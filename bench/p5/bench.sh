@@ -80,6 +80,14 @@
 # workload above.  Its commits and turn pauses are reported apart; the
 # seal and publish spans pool every Vessel (they carry no Vessel).
 #
+# SIM_EXTRA (default empty): more arguments for every Vessel's taso-sim
+# but the noisy neighbour's, for a row that is not the standard workload;
+# the table's workload line says them.  SIM_EXTRA="--turn-sleep-ms 1000"
+# leaves each agent asleep for a second after each turn, so the Warden's
+# CPU and context switches (the rate table) are an idle node's: what its
+# waiting costs with P Vessels and nothing to do.  The switches are the
+# Warden's and its children's (runc and the agents), as the CPU time is.
+#
 # Environment (gate-p1's): TXNS (4) ROWS (8) ROW_BYTES (512) SYNC (normal)
 # LANDLOCK (1); OUT (results directory, default
 # /root/taso-p5-bench-blk[-DURABLE_AT]-<time>, kept); KEEP=1 keeps the work
@@ -198,6 +206,8 @@ for _ in $(seq 100); do [[ -S "$BLK_SOCK" ]] && break; sleep 0.1; done
 mkdir -p "$DIR/spool"
 STORAGE_JSON=$(printf '{"blk": {"socket": "%s", "mounts": "%s", "spool": "%s"}}' "$BLK_SOCK" "$MNT" "$DIR/spool")
 SIM_ARGS="--turns $TURNS --txns $TXNS --rows $ROWS --row-bytes $ROW_BYTES --synchronous $SYNC"
+export SIM_EXTRA=${SIM_EXTRA:-}
+[[ -z "$SIM_EXTRA" ]] || SIM_ARGS="$SIM_ARGS $SIM_EXTRA"
 [[ "$FORKS" == 0 ]] || SIM_ARGS="$SIM_ARGS --forks $FORKS"
 [[ "$BIG_MIB" == 0 ]] || SIM_ARGS="$SIM_ARGS --big-file-mib $BIG_MIB --first-write-samples /work/first-write"
 NOISY_ARGS="--turns $TURNS --txns $NOISY_TXNS --rows $NOISY_ROWS --row-bytes $NOISY_ROW_BYTES --synchronous $SYNC"
@@ -274,7 +284,7 @@ rc = subprocess.run([bin, cfg], stdout=open(out + ".out", "w"), stderr=open(out 
 t1 = time.time()
 ru = resource.getrusage(resource.RUSAGE_CHILDREN)
 open(out + ".wall", "w").write("%f %f\n" % (t0, t1))
-open(out + ".time", "w").write("%f %f %d\n" % (ru.ru_utime, ru.ru_stime, ru.ru_maxrss))
+open(out + ".time", "w").write("%f %f %d %d %d\n" % (ru.ru_utime, ru.ru_stime, ru.ru_maxrss, ru.ru_nvcsw, ru.ru_nivcsw))
 sys.exit(rc)
 PY
     bytes_used >"$OUT/warden-$r.bytes1"
@@ -368,6 +378,8 @@ print()
 print(f"- host {host}, kernel {kernel}, taso {commit}; {note}; data at {where}")
 print(f"- durability contract: the P5 A2 facts finding of 2026-10-26 §1 (this host's row)")
 print(f"- workload: gate-p1's taso-sim, {runs} run(s) x P={p}, {turns} turns of {txns} txns x {rows} rows x {row_bytes} B, synchronous={sync}, landlock={landlock}; in-process coordinator, local store")
+if os.environ.get("SIM_EXTRA"):
+    print(f"- NOT the standard workload: taso-sim also given `{os.environ['SIM_EXTRA']}`")
 if noisy:
     print(f"- noisy neighbour: v0 of {p}, {turns} turns of {noisy_load} unsynced; the other {p - 1} as above (\"parent\" rows below are theirs)")
 if big_mib:
@@ -485,6 +497,10 @@ print(f"| durable turns / s (Seals acknowledged, every Vessel) | {all_turns / wa
 print(f"| commits / s (every Vessel) | {all_commits / wall if wall else 0:.1f} |")
 print(f"| Warden CPU (user+sys) | {cpu:.2f} s = {cpu / all_turns * 1000 if all_turns else 0:.1f} ms per turn |")
 print(f"| Warden max RSS | {rss / 1024:.0f} MiB |")
+sw = [open(f).read().split()[3:5] for f in glob.glob(os.path.join(out, "warden-*.time"))]
+if sw and all(len(x) == 2 for x in sw):
+    vol, inv = sum(int(x[0]) for x in sw), sum(int(x[1]) for x in sw)
+    print(f"| context switches, the Warden and its children | {vol} voluntary + {inv} involuntary = {(vol + inv) / wall if wall else 0:.0f} / s |")
 print()
 print("| span | n | p50 ms | p95 ms | max ms |")
 print("| --- | ---: | ---: | ---: | ---: |")
