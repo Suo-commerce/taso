@@ -827,13 +827,17 @@ impl Store {
         // reserve the store keeps ahead of its tail ([`RESERVE`]): not a
         // torn tail, never counted as cut, and kept.  Bytes that are not
         // zero, zeros among them, are what they always were.
-        let data_end = nonzero_end(&file, end, len)?;
+        let mut data_end = nonzero_end(&file, end, len)?;
         let mut cut = data_end - end;
         let mut set_aside = None;
         if pos < data_end {
-            if let Some(durable) =
-                later_durable_end(&file, &flush_mac, pos, data_end)?.filter(|d| *d > pos)
-            {
+            // A Flush record found past the damage ends where its hash
+            // ends, though that hash may end in zeros (about one log in
+            // 256): the part set aside takes it whole.
+            let (durable, flush_end) = later_durable_end(&file, &flush_mac, pos, data_end)?;
+            if let Some(durable) = durable.filter(|d| *d > pos) {
+                data_end = data_end.max(flush_end.min(len));
+                cut = data_end - end;
                 let refused = |to: &Path, error| StoreError::SetAside {
                     need: cut,
                     path: to.to_path_buf(),
@@ -2004,10 +2008,6 @@ fn no_others(f: &File) -> io::Result<Option<u32>> {
     Ok(Some(mode))
 }
 
-/// The largest durable end named by a Flush record in `from..len` of
-/// `file`: a record's head for a Flush at an offset its body names as its
-/// own, with the keyed check.  Found without the chain, which is broken
-/// at `from`.  `None` if there is none.
 /// The offset just past the last byte in `from..len` of `file` that is
 /// not zero; `from` if they all are.  Read backwards from the end, a
 /// megabyte at a time: the reserve is the zeros this skips.
@@ -2027,12 +2027,18 @@ fn nonzero_end(file: &File, from: u64, len: u64) -> io::Result<u64> {
     Ok(from)
 }
 
+/// The largest durable end named by a Flush record in `from..len` of
+/// `file`: a record's head for a Flush at an offset its body names as its
+/// own, with the keyed check.  Found without the chain, which is broken
+/// at `from`.  `None` if there is none.  Also where the last such record
+/// ends, its hash included: the hash may end in zeros, which
+/// [`nonzero_end`] alone would take for the reserve (`from` if none).
 fn later_durable_end(
     file: &File,
     flush_mac: &[u8; 32],
     from: u64,
     len: u64,
-) -> io::Result<Option<u64>> {
+) -> io::Result<(Option<u64>, u64)> {
     // A Flush record's head: magic, body length, kind.
     let mut head = [0u8; REC_HEAD as usize];
     head[..4].copy_from_slice(&REC_MAGIC.to_le_bytes());
@@ -2043,7 +2049,7 @@ fn later_durable_end(
     // this many bytes back.
     let need = REC_HEAD as usize + FLUSH_BODY;
     let mut buf = vec![0u8; CHUNK + need];
-    let (mut at, mut best) = (from, None::<u64>);
+    let (mut at, mut best, mut last_end) = (from, None::<u64>, from);
     while at < len {
         let n = ((len - at) as usize).min(buf.len());
         file.read_exact_at(&mut buf[..n], at)?;
@@ -2060,6 +2066,7 @@ fn later_durable_end(
                 let body = &buf[i + REC_HEAD as usize..i + need];
                 if let Some(d) = flush_claim(flush_mac, body, at + i as u64) {
                     best = Some(best.map_or(d, |b| b.max(d)));
+                    last_end = last_end.max(at + (i + need + HASH) as u64);
                 }
             }
             i += 1;
@@ -2069,7 +2076,7 @@ fn later_durable_end(
         }
         at += CHUNK as u64;
     }
-    Ok(best)
+    Ok((best, last_end))
 }
 
 /// Where the part of the log at `path` that begins at `from` (`bytes`
@@ -4473,7 +4480,7 @@ mod tests {
         // Every byte the log lost is in the file, as it was found.
         assert_eq!(
             std::fs::read(&aside.path).unwrap(),
-            damaged[ends[1] as usize..data_len(&damaged, ends[1]) as usize]
+            damaged[ends[1] as usize..ends[4] as usize]
         );
         assert_eq!(std::fs::read(&path).unwrap(), whole_log[..ends[1] as usize]);
         assert_eq!(
@@ -4496,7 +4503,7 @@ mod tests {
         assert_eq!((rec.cut, rec.set_aside), (0, None));
         assert_eq!(
             std::fs::read(&aside.path).unwrap(),
-            damaged[ends[1] as usize..data_len(&damaged, ends[1]) as usize]
+            damaged[ends[1] as usize..ends[4] as usize]
         );
     }
 
@@ -4578,6 +4585,54 @@ mod tests {
             .set_aside
             .expect("under the log's key the image is a Flush");
         assert_eq!((aside.durable, aside.bytes, rec.cut), (u64::MAX, tail, 0));
+    }
+
+    /// Step 8 (2026-11-28): a log whose last Flush record's hash ends in a
+    /// zero byte (about one in 256).  The open took where the records end
+    /// to be the last byte that is not zero, so the part it set aside was
+    /// that many bytes short of the record (and `damage_that_cannot_be_
+    /// set_aside...` failed once in a few runs).  The end is now the later
+    /// of that and the end of the last Flush record found past the damage.
+    #[test]
+    fn a_part_set_aside_ends_where_its_last_flush_ends_even_in_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut s = Store::create(&path).unwrap();
+        let root = s.root_seal().unwrap();
+        let b = s.fork(root).unwrap();
+        let mut ends = Vec::new();
+        for i in 0..4096u64 {
+            s.write(b, i % 64, &blocks(i as u8 | 1, 1), false).unwrap();
+            s.flush().unwrap();
+            let end = s.stats().log_bytes;
+            ends.push(end);
+            let mut last = [0xFFu8];
+            s.file.read_exact_at(&mut last, end - 1).unwrap();
+            if ends.len() > 3 && last[0] == 0 {
+                break;
+            }
+        }
+        drop(s);
+        let last = *ends.last().unwrap();
+        let mut byte = [0xFFu8];
+        File::open(&path)
+            .unwrap()
+            .read_exact_at(&mut byte, last - 1)
+            .unwrap();
+        assert_eq!(byte, [0], "no Flush hash ended in zero in 4096 groups");
+        flip(&path, ends[1] + REC_HEAD + 100);
+        let damaged = std::fs::read(&path).unwrap();
+        let (_, rec) = Store::open(&path).unwrap();
+        let aside = rec.set_aside.expect("damage, set aside");
+        assert_eq!(
+            (aside.from, aside.bytes),
+            (ends[1], last - ends[1]),
+            "the last Flush record whole, its zeros included"
+        );
+        assert_eq!(
+            std::fs::read(&aside.path).unwrap(),
+            damaged[ends[1] as usize..last as usize]
+        );
     }
 
     #[test]
