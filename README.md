@@ -128,6 +128,18 @@ test and the benchmarks that need local NVMe.
 
 Licensed under [Apache-2.0](LICENSE).
 
+## Acknowledgements
+
+The block log keeps the space ahead of its tail written with zeros and
+synced before records go there, so that a full disk refuses one write
+instead of stopping every Vessel, and a group commit's sync carries only
+data. This is a referral towards PostgreSQL's `wal_init_zero`. We chose
+it over `fallocate` after reading Andres Freund's explanation and
+measurements of why it is faster. The original explanation can be found
+on pgsql-hackers:
+[Re: Purpose of wal_init_zero](https://www.postgresql.org/message-id/4xaez4hh3cwkclr77tnkdba6wisueu32vza44iugozai5hklyb@5epf6zpo66aa)
+(2025-01-15). Thank you for your work.
+
 ## Install on one machine
 
 Walked on a fresh Scaleway Ubuntu 26.04 instance (4 vCPU, 8 GB, 30 GB
