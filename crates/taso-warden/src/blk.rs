@@ -2441,7 +2441,10 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(n > 3, "tried {n} times");
+        // Tried again; how often depends on the scheduler, and under load
+        // a 1 ms sleep can take 30 (taso-blkd's twin test: 2 tries once in
+        // 600 loaded runs, 2026-11-29).  Without the retry: one try.
+        assert!(n >= 2, "tried {n} times");
         assert!(e.contains(&format!("still busy after {n} tries")), "{e}");
         assert!(e.contains("held by: nobody found"), "{e}");
         // Anything else: once, not again.
