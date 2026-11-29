@@ -22,6 +22,9 @@
 # runs `release-gate.sh clean` on the nights it skips, so leftovers go
 # daily; its clone's target/ is cleaned past $TARGET_GIB GiB (15).
 #
+# Signals: the unit sets IgnoreSIGPIPE=no, so the gates run with SIGPIPE as
+# a shell has it (systemd's default ignores it; generic/615, 2026-11-26).
+#
 # Morning:  tail /root/release/nightly.log
 # Rerun one night by hand:  systemctl start taso-nightly
 # Reinstall after this script changes:  scripts/release-nightly.sh install
@@ -51,6 +54,12 @@ Type=oneshot
 Environment=HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=$BIN
 TimeoutStartSec=12h
+# The gates get SIGPIPE as a shell gives it.  systemd's default ignores it
+# in everything the service starts, and a script cannot take that back:
+# fstests' generic/615 then printed "stat: write error: Broken pipe" when
+# its teardown killed a loop mid-stat, and failed (the night of
+# 2026-11-26).
+IgnoreSIGPIPE=no
 EOF
     cat > /etc/systemd/system/taso-nightly.timer <<EOF
 [Unit]
