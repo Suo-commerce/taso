@@ -95,8 +95,9 @@ The rest of this README, the code and the specs use Taso's own names.
 
 ## Status
 
-Taso is **pre-release**: version 0.1 is being prepared and stored formats
-may still change before it. It runs on Linux 6.0 or later with the
+Taso is at **version 0.1**. Stored formats will change before 1.0, and a
+changed format refuses the old one by name: it is never read differently
+and never migrated. It runs on Linux 6.0 or later with the
 `ublk_drv` module, without SELinux (Ubuntu and Debian, for example), on
 one machine or in containers with Docker Compose. Kubernetes support is
 in progress.
@@ -107,7 +108,10 @@ in progress.
   [Run in containers](#run-in-containers). The demo takes under a minute.
 - **Connect your own sender:** [`docs/relay.md`](docs/relay.md), the
   contract between Taso's outbox and whoever carries its actions out.
-- **Read the design:** [`docs/spec`](docs/spec/README.md).
+- **Read the design:** [`docs/architecture.md`](docs/architecture.md),
+  Taso as it is built, and [`docs/contracts.md`](docs/contracts.md), its
+  rules clause by clause. How it came to be is in
+  [`docs/history`](docs/history/README.md).
 
 | In this repository | |
 |---|---|
