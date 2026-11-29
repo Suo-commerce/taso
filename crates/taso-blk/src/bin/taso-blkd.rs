@@ -2725,7 +2725,10 @@ mod tests {
             step,
         )
         .unwrap_err();
-        assert!(n > 3, "tried {n} times");
+        // Tried again, how often depends on the scheduler: under load a
+        // 1 ms sleep can take 30 (once in 600 runs under load, 2026-11-29:
+        // 2 tries).  Without the wait it is tried once.
+        assert!(n >= 2, "tried {n} times");
         assert!(e.starts_with(&format!("{dev} is in use (mounted?)")), "{e}");
         assert!(e.contains("held by: nobody found"), "{e}");
         assert!(e.contains(&format!("still in use after {n} tries")), "{e}");
@@ -3256,6 +3259,31 @@ mod socket_test {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// `bind_socket(path)` once the lock this test let go is free.  Other
+    /// tests of this binary start child processes at the same time, and a
+    /// child holds copies of every open file, the dropped `.lock` among
+    /// them, until it runs its own program: for that moment the lock reads
+    /// as held (`AddrInUse`).  On the test VM's full gate (2026-11-29) the
+    /// second bind was refused so; here, under load, 24 runs in 600 with
+    /// every test at once and none in 300 one at a time.  The daemon
+    /// itself starts no child.  Tried again for up to 1 s, which a lock
+    /// really held still fails.
+    fn bind_when_free(path: &Path) -> (UnixListener, OwnSocket, File) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match bind_socket(path) {
+                Ok(bound) => return bound,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < until =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => panic!("the dead socket was not replaced within 1 s: {e}"),
+            }
+        }
+    }
+
     /// A first daemon binds (0600); a second on the same path is refused
     /// while the first holds it, and the first's socket still answers.
     /// Once the first is gone, its dead socket is replaced.
@@ -3277,7 +3305,7 @@ mod socket_test {
         // The first dies: its lock goes, its socket file stays, dead.
         drop((listener, lock));
         assert!(path.exists());
-        let (_l2, own2, _k2) = bind_socket(&path).unwrap();
+        let (_l2, own2, _k2) = bind_when_free(&path);
         assert_ne!(own.id, own2.id, "a new socket");
         assert!(UnixStream::connect(&path).is_ok());
     }
@@ -3312,7 +3340,7 @@ mod socket_test {
         own1.remove();
         assert!(!path.exists(), "its own is removed");
         drop((l1, k1));
-        let (_l2, own2, _k2) = bind_socket(&path).unwrap();
+        let (_l2, own2, _k2) = bind_when_free(&path);
         own1.remove(); // a late quit of the first
         assert!(path.exists(), "the successor's socket stays");
         assert!(UnixStream::connect(&path).is_ok());
