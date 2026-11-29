@@ -1,0 +1,8 @@
+# The toolchain Taso is built, formatted and checked with: the same one CI
+# pins (`RUST_VERSION` in .github/workflows/ci.yml).  rustup reads this file
+# in the repository and installs the version on first use.  Moved by hand,
+# in the same commit as CI's pin and any code the new version asks to change.
+[toolchain]
+channel = "1.97.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]   # rustfmt: bindgen formats its output with it
