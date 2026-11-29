@@ -35,6 +35,7 @@ pub mod kube;
 pub mod ledger;
 pub mod navigate;
 pub mod nominate;
+pub mod owner;
 pub mod pack;
 pub mod policy;
 pub mod purge;
