@@ -3820,6 +3820,26 @@ pub struct Node {
     decide_slots: std::sync::Mutex<std::collections::BTreeMap<[u8; 16], DSlot>>,
 }
 
+/// What [`Node::open_and_recover`] leaves: the Vessel open and recovered,
+/// with its ledger open (D115 step 5).
+struct Opened {
+    vessel: Vessel<BlkLayers>,
+    effects: Effects,
+    publisher: SealPublisher,
+    /// The last Seal, if its publish failed: retried before the agent's
+    /// first effect.
+    unpublished: Option<(Position, String)>,
+    start: Start,
+    verdict: Verdict,
+    settled: Settled,
+}
+
+/// Whose lines an opening logs: a run's entry, or a Vessel by id.
+enum Who<'a> {
+    Entry(&'a VesselConf),
+    Id(&'a str),
+}
+
 /// `warden.max_concurrent_verifiers` (§11.1).
 const MAX_CONCURRENT_VERIFIERS: usize = 2;
 
@@ -4373,15 +4393,8 @@ impl Node {
     /// At an open (D69): every open attempt of `vessel` closed
     /// `Interrupted`, and every `/candidate` dataset of a finished attempt
     /// destroyed by guid (D66).
-    fn settle_attempts(
-        &self,
-        vc: &VesselConf,
-        vessel: &mut Vessel<BlkLayers>,
-    ) -> Result<(), DaemonError> {
-        self.settle_attempts_with(vessel, &|m| self.log(vc, m))
-    }
-
-    /// [`Node::settle_attempts`] logging through `log`.
+    /// Close `vessel`'s open attempts (D69) and destroy their leftovers
+    /// (D66), logging through `log`.
     fn settle_attempts_with(
         &self,
         vessel: &mut Vessel<BlkLayers>,
@@ -4659,17 +4672,13 @@ impl Node {
                 }
                 Err(None) => continue,
             };
-            let mut vessel = match self.open_held(id, &log) {
-                Ok(v) => v,
+            let mut vessel = match self.open_and_recover(id, None, &Who::Id(&label)) {
+                Ok(o) => o.vessel,
                 Err(e) => {
                     log(format!("purge: opening it: {e}"));
                     continue;
                 }
             };
-            if let Err(e) = self.settle_attempts_with(&mut vessel, &log) {
-                log(format!("purge: {e}"));
-                continue;
-            }
             let packs = match self.packs(id) {
                 Ok(p) => p,
                 Err(e) => {
@@ -4810,19 +4819,14 @@ impl Node {
             Err(Some(_)) => return None, // running: its session runs it
             Err(None) => return Some(now + QUEUE_BUSY), // the decider or a start has it
         };
-        let mut vessel = match self.open_held(id, &log) {
-            Ok(v) => v,
+        let mut vessel = match self.open_and_recover(id, None, &Who::Id(&label)) {
+            Ok(o) => o.vessel,
             Err(e) => {
                 log(format!("verifier: opening it: {e}"));
                 return later();
             }
         };
         log("opened here to run its verifier (D88, N5a)".into());
-        if let Err(e) = self.settle_attempts_with(&mut vessel, &log) {
-            log(format!("verifier: {e}"));
-            return later();
-        }
-        self.finish_sanctions(&mut vessel, &log);
         std::thread::scope(|scope| {
             let mut v = Verifications::new(scope, self, label.clone()).with_slot(slot);
             v.launch(&mut vessel);
@@ -5010,17 +5014,12 @@ impl Node {
             return Err((why, job));
         }
         let label = id_hex(id);
-        let log = |m: String| eprintln!("taso-wardend[{}] {label}: {m}", self.config.warden.get());
-        let mut vessel = match self.open_held(id, &log) {
-            Ok(v) => v,
+        let mut opened = match self.open_and_recover(id, None, &Who::Id(&label)) {
+            Ok(o) => o,
             Err(e) => return Err((format!("opening Vessel {label}: {e}"), job)),
         };
-        log("opened here for the decider (D74)".into());
-        if let Err(e) = self.settle_attempts_with(&mut vessel, &log) {
-            return Err((format!("Vessel {label}: {e}"), job));
-        }
-        self.finish_sanctions(&mut vessel, &log);
-        self.do_job(&mut vessel, None, job);
+        self.say(&Who::Id(&label), "opened here for the decider (D74)");
+        self.do_job(&mut opened.vessel, None, job);
         Ok(())
     }
 
@@ -5306,25 +5305,6 @@ impl Node {
             rebuilt.kept.display()
         ));
         Ok(Some((vessel, rebuilt)))
-    }
-
-    /// Open the Vessel `id`, which this Warden holds and whose state
-    /// directory is on this node, for the Warden's own work on it (the
-    /// decider's open, a waiting verifier, the purge at the TTL): rebuilt
-    /// first if it is behind its log ([`Node::rebuild_if_behind`]; V-c:
-    /// every opener, through one step), else opened as it is.
-    fn open_held(
-        &self,
-        id: ChronicleId,
-        log: &dyn Fn(String),
-    ) -> Result<Vessel<BlkLayers>, DaemonError> {
-        if let Some((vessel, _)) = self.rebuild_if_behind(id, log)? {
-            return Ok(vessel);
-        }
-        self.host()
-            .open(id)
-            .map(|(v, _)| v)
-            .map_err(DaemonError::Vessel)
     }
 
     /// Find, open or rebirth the Vessel (step 1).
@@ -5635,6 +5615,385 @@ impl Node {
         }
     }
 
+    /// The one opening and recovery step (D115 step 5, spec rev. 42), the
+    /// same for every caller: a run, the decider, the verifiers' waiting
+    /// list and the TTL pass.  Found (`vc`: as a start finds it, born,
+    /// rebuilt or taken over; `None`: by id, a Vessel this Warden holds
+    /// with its state here, rebuilt first if behind its log), then settled
+    /// at its last Seal, its last Seal published, old Seal layers folded,
+    /// open attempts closed, committed sanctions finished, its ledger
+    /// opened (which reconciles), a recorded promotion finished and the
+    /// child's files adopted.  What only a config entry asks for (a
+    /// configured Candidate or promotion, forks waiting for their sender)
+    /// is done only with `vc`.  Before rev. 42 the decider, a waiting
+    /// verifier and the TTL pass each did a part of this.
+    fn open_and_recover(
+        &self,
+        id: ChronicleId,
+        vc: Option<&VesselConf>,
+        who: &Who<'_>,
+    ) -> Result<Opened, DaemonError> {
+        let (mut vessel, start, verdict, rebuilt_here) = match vc {
+            Some(vc) => self.start(vc)?,
+            None => self.open_by_id(id, who)?,
+        };
+        self.say(who, format_args!("dataset {}", vessel.dataset()));
+        let birth_turn = match vessel.last_seal() {
+            None => self.host().birth_turn(&vessel)?,
+            Some(_) => BIRTH_TURN,
+        };
+        let settled = settle_at(&mut vessel, birth_turn)?;
+        if let Some(vc) = vc {
+            self.reopen_waiting_forks(vc);
+        }
+        if let Some(b) = settled.birth {
+            self.say(
+                who,
+                format_args!(
+                    "birth Seal at lsn {} (turn {})",
+                    b.lsn.get(),
+                    birth_turn.get()
+                ),
+            );
+        }
+        // D93 class (i): a reset from past the last Seal is a loss the Warden
+        // can see, so it is named: where the state was, where it is now, how
+        // many records stay in the log without being in the filesystem, and
+        // how many blocks of the filesystem went — the agent's own writes
+        // after the Seal add no record, so the block count is their only
+        // mention (E3 [seal write], the test VM 2026-10-28).
+        let blocks = match settled.discarded_blocks {
+            Some(n) => format!("; {n} block(s) of the Vessel's filesystem discarded"),
+            None => String::new(),
+        };
+        match (settled.rolled_back_to, settled.was_at) {
+            // After a rebuild here the "rebuilt here" line has said where
+            // the Vessel stands, what was lost and what was discarded:
+            // the lines below would read as a second, ordinary reset
+            // (D&D R5-b (a)).  Never silent about blocks, though: if this
+            // settle discarded any, it is said as always.
+            _ if rebuilt_here && settled.discarded_blocks.unwrap_or(0) == 0 => {}
+            (Some(s), Some(at)) if settled.discarded() > 0 || settled.discarded_blocks.unwrap_or(0) > 0 => self.say(who,
+                format_args!(
+                    "state at lsn {} reset to the Seal at lsn {}: {} record(s) after the Seal stay in the log and are not in the Vessel's filesystem{blocks}",
+                    at.lsn.get(),
+                    s.lsn.get(),
+                    settled.discarded()
+                ),
+            ),
+            (Some(s), _) => self.say(who,
+                format_args!("state at its last Seal (lsn {}): nothing reset{blocks}", s.lsn.get()),
+            ),
+            // No Seal to put the state at: not reached, a start takes the
+            // birth Seal first, and a Seal without its layer is refused
+            // by the settle above (C-a (a)).
+            (None, _) => {}
+        }
+        let mut publisher = SealPublisher {
+            storage: Clone::clone(&self.storage),
+            packs: self.packs(id)?,
+            origin: self.origin(&vessel)?,
+            published: 0,
+            pruned: 0,
+            prune_failures: 0,
+            prune_error: None,
+            local_seals: self.config.storage.local_seals,
+            folded: 0,
+            fold_failures: (0, None),
+        };
+        // A crash between taking a Seal and publishing it, or the birth
+        // Seal just taken: publish now.  Counted only if this shipped it (a
+        // Seal published before the restart is not published again).
+        // A failure is retried before the agent's first effect and
+        // counted, as a turn's (round 2, R2-05).
+        let mut unpublished: Option<(Position, String)> = None;
+        if let Some(seal) = vessel.last_seal() {
+            match publisher.publish(&mut vessel, seal) {
+                Ok(true) => publisher.published += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    self.say(
+                        who,
+                        format_args!(
+                            "publishing the last Seal (lsn {}) failed: {e}",
+                            seal.lsn.get()
+                        ),
+                    );
+                    unpublished = Some((seal, e.to_string()));
+                }
+            }
+        }
+        // Its dataset is settled here and its last Seal has been
+        // published, or the publish has failed and said so: a fork of it
+        // may start (C6).  After the publish, not before it (D101, C-b
+        // (a)): a fork starts only from a shipped Seal, so one let go
+        // before the publish would find the newest Seal unshipped and be
+        // refused.  If the publish failed, the fork is refused by name
+        // until the Seal is shipped.
+        self.started
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(*id.as_bytes());
+        // Old Seal layers this node no longer needs, a bounded number per
+        // start (S-c, R-d (a)): an upgraded node's backlog goes over a few
+        // starts.  A failure is logged and the run goes on.
+        match vessel.fold_old_seals(self.config.storage.local_seals, FOLDS_AT_START) {
+            Ok(0) => {}
+            Ok(n) => self.say(
+                who,
+                format_args!(
+                    "folded {n} old Seal layer(s) into newer ones (in the bucket only now)"
+                ),
+            ),
+            Err(e) => self.say(who, format_args!("folding old Seal layers failed: {e}")),
+        }
+        // Open attempts closed, leftovers destroyed (D69, D66).
+        self.settle_attempts_with(&mut vessel, &|m| self.say(who, m))?;
+        // Sanctions committed and not completed are finished (§5.3 step 6).
+        self.finish_sanctions(&mut vessel, &|m| self.say(who, m));
+        // The entry's Candidate (§3.1), nominated at each start; the same
+        // request answers from the log (D61).
+        if let Some((vc, c)) = vc.and_then(|vc| vc.candidate.as_deref().map(|c| (vc, c))) {
+            let seal = match c.seal {
+                SealAt::Last => None,
+                SealAt::At(l) => Some(l),
+            };
+            self.nominate(
+                vc,
+                &mut vessel,
+                seal,
+                c.exclude.clone(),
+                NominatedBy::Config,
+            );
+        }
+        let effects_publisher =
+            PackPublisher::new(self.packs(id)?, self.coord.clone(), self.config.warden);
+        // Who may release effects: the entry's say, else the node's
+        // default (c-e), else by origin (a fork holds).
+        let mode = EffectsConf::mode(
+            vc.or_else(|| self.config.vessels.iter().find(|c| c.id() == id))
+                .and_then(|c| c.effects)
+                .or(self.config.effects),
+            &vessel.lineage().origin,
+        );
+        let (mut effects, reconciled) =
+            Effects::open(mode, Box::new(effects_publisher), &mut vessel)?;
+        self.say(
+            who,
+            format_args!("effects ({mode:?}) reconciled: {reconciled:?}"),
+        );
+        // A promotion recorded but not adopted (the Warden died in
+        // between): finished before the agent runs, from the child's log
+        // on this node.  Without that log the Vessel does not start: it
+        // would run with the futures it chose not yet released.
+        if let Some(p) = effects.pending_promotion() {
+            let child = self.host().read_log_of(p.child).map_err(|e| {
+                DaemonError::Refused(format!(
+                    "a promotion of {} at its Seal lsn {} is recorded but not adopted, and its log cannot be read here: {e}",
+                    id_hex(p.child),
+                    p.seal.get()
+                ))
+            })?;
+            let adopted = match effects.finish_promotion(&mut vessel, &child) {
+                Ok(a) => a,
+                // Done; listed once a ship succeeds.
+                Err(crate::effects::PromoteError::AdoptionNotShipped {
+                    adopted, error, ..
+                }) => {
+                    self.say(who,
+                        format_args!("the adoption is recorded but not shipped yet ({error}): not listed until it is"),
+                    );
+                    adopted
+                }
+                Err(e) => {
+                    return Err(DaemonError::Refused(format!(
+                        "finishing the promotion of {} at its Seal lsn {}: {e:?}",
+                        id_hex(p.child),
+                        p.seal.get()
+                    )))
+                }
+            };
+            self.say(
+                who,
+                format_args!(
+                    "finished the promotion of {} at its Seal lsn {}: {} effect(s) adopted",
+                    id_hex(p.child),
+                    p.seal.get(),
+                    adopted.len()
+                ),
+            );
+        }
+        // A config-driven promotion: the child is a fork of this Vessel,
+        // on this node, whose agent has already run and sealed.  Used by
+        // the no-trace gate (P3 file 10).
+        //
+        // Skipped when the child was already promoted (a previous start
+        // with the same config completed the promotion, or crash recovery
+        // above finished it): [`promoted_before`].
+        if let Some((vc, pc)) = vc.and_then(|vc| vc.promote.as_ref().map(|pc| (vc, pc))) {
+            let child_id = taso_core::record::vessel_id(vc.namespace, pc.child.as_bytes());
+            let frames = vessel
+                .chronicle()
+                .frames()
+                .map_err(|e| DaemonError::Io(format!("reading frames for promotion check: {e}")))?;
+            // The child's log names the Seal it was forked at: where the
+            // records pruning took from this Vessel's log are looked for
+            // in its shipped packs.  Without it only the local log speaks.
+            let fork = self
+                .host()
+                .read_log_of(child_id)
+                .ok()
+                .and_then(|c| c.lineage.origin.parent().map(|p| p.seal));
+            let packs = self.packs(vessel.id())?;
+            let already = promoted_before(&frames, child_id, fork, |from, to| {
+                packs.shipped_frames(from, to)
+            })
+            .map_err(|e| {
+                DaemonError::Refused(format!(
+                    "promote: whether {:?} was promoted before cannot be read from this Vessel's shipped log: {e}",
+                    pc.child
+                ))
+            })?;
+            if already {
+                self.say(
+                    who,
+                    format_args!("promote: {} already promoted, skipping", pc.child),
+                );
+            } else {
+                let child = self.host().read_log_of(child_id).map_err(|e| {
+                    DaemonError::Refused(format!(
+                        "promote: the child {:?} ({})'s log cannot be read here: {e}",
+                        pc.child,
+                        id_hex(child_id)
+                    ))
+                })?;
+                let (record, adopted) = match effects.promote(&mut vessel, &child, pc.seal) {
+                    Ok(r) => r,
+                    // Done; listed once a ship succeeds.
+                    Err(crate::effects::PromoteError::AdoptionNotShipped {
+                        promotion,
+                        adopted,
+                        error,
+                    }) => {
+                        self.say(who,
+                            format_args!("the adoption is recorded but not shipped yet ({error}): not listed until it is"),
+                        );
+                        (promotion, adopted)
+                    }
+                    Err(e) => {
+                        return Err(DaemonError::Refused(format!(
+                            "promote: {} at {:?}: {e:?}",
+                            pc.child, pc.seal
+                        )))
+                    }
+                };
+                self.say(
+                    who,
+                    format_args!(
+                        "promoted {} at Seal lsn {}: {} effect(s) adopted",
+                        id_hex(record.child),
+                        record.seal.get(),
+                        adopted.len()
+                    ),
+                );
+            }
+        }
+
+        // The promoted child's files (C7): the adoption Seal, before the
+        // agent runs, from the child's log on this node (forks are
+        // node-bound), then published at once.
+        if let Some(p) = vessel.adoption_pending()? {
+            let refused = |e: VesselError| {
+                DaemonError::Refused(format!(
+                    "adopting the files of {} promoted at its Seal lsn {}: {e}",
+                    id_hex(p.child),
+                    p.seal.get()
+                ))
+            };
+            let child = self.host().read_log_of(p.child).map_err(refused)?;
+            let seal = self
+                .host()
+                .adopt_files(&mut vessel, &p, &child, &self.storage.sender())
+                .map_err(refused)?;
+            self.say(
+                who,
+                format_args!(
+                    "adopted the files of {} at its Seal lsn {}: the adoption Seal at lsn {}",
+                    id_hex(p.child),
+                    p.seal.get(),
+                    seal.lsn.get()
+                ),
+            );
+            match publisher.publish(&mut vessel, seal) {
+                // It covers the start's Seal: the log ships through both.
+                Ok(true) => {
+                    publisher.published += 1;
+                    unpublished = None;
+                }
+                Ok(false) => unpublished = None,
+                Err(e) => {
+                    self.say(
+                        who,
+                        format_args!(
+                            "publishing the adoption Seal (lsn {}) failed: {e}",
+                            seal.lsn.get()
+                        ),
+                    );
+                    unpublished = Some((seal, e.to_string()));
+                }
+            }
+        }
+
+        Ok(Opened {
+            vessel,
+            effects,
+            publisher,
+            unpublished,
+            start,
+            verdict,
+            settled,
+        })
+    }
+
+    /// Open a Vessel by id (D115's find step without an entry): never a
+    /// purged one (§6.5); only one this Warden holds with its state here;
+    /// rebuilt first if behind its log (D99); a Template-born one's
+    /// interrupted Birth finished (§5.6).
+    fn open_by_id(
+        &self,
+        id: ChronicleId,
+        who: &Who<'_>,
+    ) -> Result<(Vessel<BlkLayers>, Start, Verdict, bool), DaemonError> {
+        if let Some(why) = self.purged_at(id)? {
+            return Err(DaemonError::Refused(why));
+        }
+        self.mine_here(id).map_err(DaemonError::Refused)?;
+        let (mut vessel, verdict, rebuilt) =
+            match self.rebuild_if_behind(id, &|m| self.say(who, m))? {
+                Some((v, r)) => (v, verdict_after_rebirth(&r.reborn), true),
+                None => {
+                    let (v, r) = self.host().open(id).map_err(DaemonError::Vessel)?;
+                    (v, verdict_after_open(&r), false)
+                }
+            };
+        if matches!(vessel.lineage().origin, Origin::Template { .. }) {
+            self.host()
+                .finish_birth(&mut vessel, &self.packs(id)?, &|p| self.birth_failpoint(p))
+                .map_err(|e| DaemonError::Refused(format!("finishing its Birth: {e}")))?;
+        }
+        Ok((vessel, Start::Open, verdict, rebuilt))
+    }
+
+    /// Log a line for `who`: as the run of its entry logs, or by id.
+    fn say(&self, who: &Who<'_>, msg: impl fmt::Display) {
+        match who {
+            Who::Entry(vc) => self.log(vc, msg),
+            Who::Id(label) => {
+                eprintln!("taso-wardend[{}] {label}: {msg}", self.config.warden.get())
+            }
+        }
+    }
+
     /// Run one Vessel until its agent exits (see the module docs).
     pub fn run_vessel(&self, vc: &VesselConf) -> Result<Report, DaemonError> {
         self.run_vessel_until(vc, &Stop::new())
@@ -5682,321 +6041,25 @@ impl Node {
         // The decider waits for this run, and this run for an open of the
         // decider's (D74).
         let _slot = self.hold_for_run(*vc.id().as_bytes());
-        let (mut vessel, start, verdict, rebuilt_here) = self.start(vc)?;
         let id = vc.id();
+        let Opened {
+            mut vessel,
+            mut effects,
+            mut publisher,
+            mut unpublished,
+            start,
+            verdict,
+            settled,
+        } = self.open_and_recover(id, Some(vc), &Who::Entry(vc))?;
         // The holding this run is: another one at the coordinator is a
         // fence (finding 6).
         let held_at = vessel.chronicle().epoch();
-        self.log(vc, format_args!("dataset {}", vessel.dataset()));
-        let birth_turn = match vessel.last_seal() {
-            None => self.host().birth_turn(&vessel)?,
-            Some(_) => BIRTH_TURN,
-        };
-        let settled = settle_at(&mut vessel, birth_turn)?;
-        self.reopen_waiting_forks(vc);
-        if let Some(b) = settled.birth {
-            self.log(
-                vc,
-                format_args!(
-                    "birth Seal at lsn {} (turn {})",
-                    b.lsn.get(),
-                    birth_turn.get()
-                ),
-            );
-        }
-        // D93 class (i): a reset from past the last Seal is a loss the Warden
-        // can see, so it is named: where the state was, where it is now, how
-        // many records stay in the log without being in the filesystem, and
-        // how many blocks of the filesystem went — the agent's own writes
-        // after the Seal add no record, so the block count is their only
-        // mention (E3 [seal write], the test VM 2026-10-28).
-        let blocks = match settled.discarded_blocks {
-            Some(n) => format!("; {n} block(s) of the Vessel's filesystem discarded"),
-            None => String::new(),
-        };
-        match (settled.rolled_back_to, settled.was_at) {
-            // After a rebuild here the "rebuilt here" line has said where
-            // the Vessel stands, what was lost and what was discarded:
-            // the lines below would read as a second, ordinary reset
-            // (D&D R5-b (a)).  Never silent about blocks, though: if this
-            // settle discarded any, it is said as always.
-            _ if rebuilt_here && settled.discarded_blocks.unwrap_or(0) == 0 => {}
-            (Some(s), Some(at)) if settled.discarded() > 0 || settled.discarded_blocks.unwrap_or(0) > 0 => self.log(
-                vc,
-                format_args!(
-                    "state at lsn {} reset to the Seal at lsn {}: {} record(s) after the Seal stay in the log and are not in the Vessel's filesystem{blocks}",
-                    at.lsn.get(),
-                    s.lsn.get(),
-                    settled.discarded()
-                ),
-            ),
-            (Some(s), _) => self.log(
-                vc,
-                format_args!("state at its last Seal (lsn {}): nothing reset{blocks}", s.lsn.get()),
-            ),
-            // No Seal to put the state at: not reached, a start takes the
-            // birth Seal first, and a Seal without its layer is refused
-            // by the settle above (C-a (a)).
-            (None, _) => {}
-        }
-        let mut publisher = SealPublisher {
-            storage: Clone::clone(&self.storage),
-            packs: self.packs(id)?,
-            origin: self.origin(&vessel)?,
-            published: 0,
-            pruned: 0,
-            prune_failures: 0,
-            prune_error: None,
-            local_seals: self.config.storage.local_seals,
-            folded: 0,
-            fold_failures: (0, None),
-        };
-        // A crash between taking a Seal and publishing it, or the birth
-        // Seal just taken: publish now.  Counted only if this shipped it (a
-        // Seal published before the restart is not published again).
-        // A failure is retried before the agent's first effect and
-        // counted, as a turn's (round 2, R2-05).
-        let mut unpublished: Option<(Position, String)> = None;
-        if let Some(seal) = vessel.last_seal() {
-            match publisher.publish(&mut vessel, seal) {
-                Ok(true) => publisher.published += 1,
-                Ok(false) => {}
-                Err(e) => {
-                    self.log(
-                        vc,
-                        format_args!(
-                            "publishing the last Seal (lsn {}) failed: {e}",
-                            seal.lsn.get()
-                        ),
-                    );
-                    unpublished = Some((seal, e.to_string()));
-                }
-            }
-        }
-        // Its dataset is settled here and its last Seal has been
-        // published, or the publish has failed and said so: a fork of it
-        // may start (C6).  After the publish, not before it (D101, C-b
-        // (a)): a fork starts only from a shipped Seal, so one let go
-        // before the publish would find the newest Seal unshipped and be
-        // refused.  If the publish failed, the fork is refused by name
-        // until the Seal is shipped.
-        self.started
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(*id.as_bytes());
-        // Old Seal layers this node no longer needs, a bounded number per
-        // start (S-c, R-d (a)): an upgraded node's backlog goes over a few
-        // starts.  A failure is logged and the run goes on.
-        match vessel.fold_old_seals(self.config.storage.local_seals, FOLDS_AT_START) {
-            Ok(0) => {}
-            Ok(n) => self.log(
-                vc,
-                format_args!(
-                    "folded {n} old Seal layer(s) into newer ones (in the bucket only now)"
-                ),
-            ),
-            Err(e) => self.log(vc, format_args!("folding old Seal layers failed: {e}")),
-        }
-        // Open attempts closed, leftovers destroyed (D69, D66).
-        self.settle_attempts(vc, &mut vessel)?;
-        // Sanctions committed and not completed are finished (§5.3 step 6).
-        self.finish_sanctions(&mut vessel, &|m| self.log(vc, m));
         // Its TTL starts at its first run here, if it has not (D81).
         if self.config.purge.is_some() {
             if let Err(e) = self.ttl_start(id) {
                 self.log(vc, format_args!("its TTL start: {e}"));
             }
         }
-        // The entry's Candidate (§3.1), nominated at each start; the same
-        // request answers from the log (D61).
-        if let Some(c) = vc.candidate.as_deref() {
-            let seal = match c.seal {
-                SealAt::Last => None,
-                SealAt::At(l) => Some(l),
-            };
-            self.nominate(
-                vc,
-                &mut vessel,
-                seal,
-                c.exclude.clone(),
-                NominatedBy::Config,
-            );
-        }
-        let effects_publisher =
-            PackPublisher::new(self.packs(id)?, self.coord.clone(), self.config.warden);
-        // Who may release effects: the entry's say, else the node's
-        // default (c-e), else by origin (a fork holds).
-        let mode = EffectsConf::mode(vc.effects.or(self.config.effects), &vessel.lineage().origin);
-        let (mut effects, reconciled) =
-            Effects::open(mode, Box::new(effects_publisher), &mut vessel)?;
-        self.log(
-            vc,
-            format_args!("effects ({mode:?}) reconciled: {reconciled:?}"),
-        );
-        // A promotion recorded but not adopted (the Warden died in
-        // between): finished before the agent runs, from the child's log
-        // on this node.  Without that log the Vessel does not start: it
-        // would run with the futures it chose not yet released.
-        if let Some(p) = effects.pending_promotion() {
-            let child = self.host().read_log_of(p.child).map_err(|e| {
-                DaemonError::Refused(format!(
-                    "a promotion of {} at its Seal lsn {} is recorded but not adopted, and its log cannot be read here: {e}",
-                    id_hex(p.child),
-                    p.seal.get()
-                ))
-            })?;
-            let adopted = match effects.finish_promotion(&mut vessel, &child) {
-                Ok(a) => a,
-                // Done; listed once a ship succeeds.
-                Err(crate::effects::PromoteError::AdoptionNotShipped {
-                    adopted, error, ..
-                }) => {
-                    self.log(
-                        vc,
-                        format_args!("the adoption is recorded but not shipped yet ({error}): not listed until it is"),
-                    );
-                    adopted
-                }
-                Err(e) => {
-                    return Err(DaemonError::Refused(format!(
-                        "finishing the promotion of {} at its Seal lsn {}: {e:?}",
-                        id_hex(p.child),
-                        p.seal.get()
-                    )))
-                }
-            };
-            self.log(
-                vc,
-                format_args!(
-                    "finished the promotion of {} at its Seal lsn {}: {} effect(s) adopted",
-                    id_hex(p.child),
-                    p.seal.get(),
-                    adopted.len()
-                ),
-            );
-        }
-        // A config-driven promotion: the child is a fork of this Vessel,
-        // on this node, whose agent has already run and sealed.  Used by
-        // the no-trace gate (P3 file 10).
-        //
-        // Skipped when the child was already promoted (a previous start
-        // with the same config completed the promotion, or crash recovery
-        // above finished it): [`promoted_before`].
-        if let Some(pc) = &vc.promote {
-            let child_id = taso_core::record::vessel_id(vc.namespace, pc.child.as_bytes());
-            let frames = vessel
-                .chronicle()
-                .frames()
-                .map_err(|e| DaemonError::Io(format!("reading frames for promotion check: {e}")))?;
-            // The child's log names the Seal it was forked at: where the
-            // records pruning took from this Vessel's log are looked for
-            // in its shipped packs.  Without it only the local log speaks.
-            let fork = self
-                .host()
-                .read_log_of(child_id)
-                .ok()
-                .and_then(|c| c.lineage.origin.parent().map(|p| p.seal));
-            let packs = self.packs(vessel.id())?;
-            let already = promoted_before(&frames, child_id, fork, |from, to| {
-                packs.shipped_frames(from, to)
-            })
-            .map_err(|e| {
-                DaemonError::Refused(format!(
-                    "promote: whether {:?} was promoted before cannot be read from this Vessel's shipped log: {e}",
-                    pc.child
-                ))
-            })?;
-            if already {
-                self.log(
-                    vc,
-                    format_args!("promote: {} already promoted, skipping", pc.child),
-                );
-            } else {
-                let child = self.host().read_log_of(child_id).map_err(|e| {
-                    DaemonError::Refused(format!(
-                        "promote: the child {:?} ({})'s log cannot be read here: {e}",
-                        pc.child,
-                        id_hex(child_id)
-                    ))
-                })?;
-                let (record, adopted) = match effects.promote(&mut vessel, &child, pc.seal) {
-                    Ok(r) => r,
-                    // Done; listed once a ship succeeds.
-                    Err(crate::effects::PromoteError::AdoptionNotShipped {
-                        promotion,
-                        adopted,
-                        error,
-                    }) => {
-                        self.log(
-                            vc,
-                            format_args!("the adoption is recorded but not shipped yet ({error}): not listed until it is"),
-                        );
-                        (promotion, adopted)
-                    }
-                    Err(e) => {
-                        return Err(DaemonError::Refused(format!(
-                            "promote: {} at {:?}: {e:?}",
-                            pc.child, pc.seal
-                        )))
-                    }
-                };
-                self.log(
-                    vc,
-                    format_args!(
-                        "promoted {} at Seal lsn {}: {} effect(s) adopted",
-                        id_hex(record.child),
-                        record.seal.get(),
-                        adopted.len()
-                    ),
-                );
-            }
-        }
-
-        // The promoted child's files (C7): the adoption Seal, before the
-        // agent runs, from the child's log on this node (forks are
-        // node-bound), then published at once.
-        if let Some(p) = vessel.adoption_pending()? {
-            let refused = |e: VesselError| {
-                DaemonError::Refused(format!(
-                    "adopting the files of {} promoted at its Seal lsn {}: {e}",
-                    id_hex(p.child),
-                    p.seal.get()
-                ))
-            };
-            let child = self.host().read_log_of(p.child).map_err(refused)?;
-            let seal = self
-                .host()
-                .adopt_files(&mut vessel, &p, &child, &self.storage.sender())
-                .map_err(refused)?;
-            self.log(
-                vc,
-                format_args!(
-                    "adopted the files of {} at its Seal lsn {}: the adoption Seal at lsn {}",
-                    id_hex(p.child),
-                    p.seal.get(),
-                    seal.lsn.get()
-                ),
-            );
-            match publisher.publish(&mut vessel, seal) {
-                // It covers the start's Seal: the log ships through both.
-                Ok(true) => {
-                    publisher.published += 1;
-                    unpublished = None;
-                }
-                Ok(false) => unpublished = None,
-                Err(e) => {
-                    self.log(
-                        vc,
-                        format_args!(
-                            "publishing the adoption Seal (lsn {}) failed: {e}",
-                            seal.lsn.get()
-                        ),
-                    );
-                    unpublished = Some((seal, e.to_string()));
-                }
-            }
-        }
-
         // A reborn (or adopting) dataset was received unmounted.
         self.storage
             .ensure_mounted(vessel.dataset())
