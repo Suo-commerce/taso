@@ -3061,6 +3061,26 @@ impl<'s, 'e> Verifications<'s, 'e> {
 /// before its container is killed (C7).
 const PROMOTED_GRACE: Duration = Duration::from_secs(2);
 
+/// How long an agent whose request was refused as fenced has to read that
+/// refusal and exit by itself before its container is killed.  A fenced
+/// Warden says so in its own log and tells its agent, both (decided
+/// 2026-10-29; E3's line F).  Killed at once (finding 6, 73594c2), the
+/// agent lost the race with its reply: E3 on main bbbd06a, both takeover
+/// rounds of the subset, "no reply (the agent is gone)".
+const FENCED_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether the run's stop thread kills the agent now: a stop was asked
+/// for, or the grace after a promotion (C7) or after a fence is over.
+fn kill_due(
+    stop: bool,
+    promoted_since: Option<std::time::Instant>,
+    fenced_since: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    stop || promoted_since.is_some_and(|t| now.saturating_duration_since(t) >= PROMOTED_GRACE)
+        || fenced_since.is_some_and(|t| now.saturating_duration_since(t) >= FENCED_GRACE)
+}
+
 /// End an agent the run cannot go on with: the Warden kills container
 /// `id` until `agent`, the thread that runs it, is done (`exited`), and
 /// joins that thread.  A kill can fail while the container is still being
@@ -6150,10 +6170,14 @@ impl Node {
         // while the container is still being created).
         // A promotion asked for over the Field ends the run too, after a
         // grace for the agent to exit by itself (C7).
+        // A request refused as fenced ends the run the same way, after
+        // FENCED_GRACE for the agent to read its refusal (finding 6).
+        let fenced_end = Stop::new();
         let stopper = {
-            let (stop, promoted, exited, id) = (
+            let (stop, promoted, fenced_end, exited, id) = (
                 stop.clone(),
                 promoted.clone(),
+                fenced_end.clone(),
                 exited.clone(),
                 spec.id.clone(),
             );
@@ -6161,12 +6185,16 @@ impl Node {
             std::thread::Builder::new().spawn(move || {
                 let mut killed = false;
                 let mut since: Option<std::time::Instant> = None;
+                let mut fenced_since: Option<std::time::Instant> = None;
                 while !exited.load(Ordering::SeqCst) {
                     if promoted.requested() {
                         since.get_or_insert_with(std::time::Instant::now);
                     }
-                    let grace_over = since.is_some_and(|t| t.elapsed() >= PROMOTED_GRACE);
-                    if stop.requested() || grace_over {
+                    if fenced_end.requested() {
+                        fenced_since.get_or_insert_with(std::time::Instant::now);
+                    }
+                    let now = std::time::Instant::now();
+                    if kill_due(stop.requested(), since, fenced_since, now) {
                         killed |= runc.kill(&id).is_ok();
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -6214,9 +6242,11 @@ impl Node {
         let last_run = vc.restart == Restart::Never && self.requested.runs_once(id.as_bytes());
         // Fenced: another Warden holds the Vessel now (the maturity
         // review's finding 6; D&D 6 (a) + (d), 2026-11-27).  Its agent is
-        // stopped, through this run's own stop, and the run says so: the
-        // supervisor does not start it again here.  Learnt from the first
-        // request refused as fenced, or by the watch below.
+        // stopped and the run says so: the supervisor does not start it
+        // again here.  Learnt from the first request refused as fenced,
+        // which tells the agent and stops it after FENCED_GRACE (E-1 (b),
+        // 2026-11-29), or by the watch below, which stops it at once:
+        // no request is waiting for a reply there.
         let fenced: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let holding = {
             let (coord, exited, stop, fenced) = (
@@ -6254,7 +6284,7 @@ impl Node {
                 format_args!("no thread to watch who holds it ({e}): a fence is learnt from the first request it refuses"),
             );
         }
-        let (run_stop, run_fenced) = (stop.clone(), fenced.clone());
+        let (run_fenced_end, run_fenced) = (fenced_end.clone(), fenced.clone());
         let (warden_stop, promoted_now) = (stop.clone(), promoted.clone());
         let linger = move || last_run && !warden_stop.requested() && !promoted_now.requested();
         let stop = || exited.load(Ordering::SeqCst);
@@ -6319,14 +6349,16 @@ impl Node {
                             self.log(
                                 vc,
                                 format_args!(
-                                    "fenced: {request} refused, another Warden holds this Vessel now: {message}; its agent is stopped, and the Vessel is not started again here"
+                                    "fenced: {request} refused, another Warden holds this Vessel now: {message}; its agent is told, stopped if it has not exited within {FENCED_GRACE:?}, and the Vessel is not started again here"
                                 ),
                             );
                             run_fenced
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                                 .get_or_insert_with(|| message.to_string());
-                            run_stop.request();
+                            // Not at once: the refusal is on its way to
+                            // the agent (FENCED_GRACE).
+                            run_fenced_end.request();
                         }
                         ServeEvent::Waiting { unanswered } => self.log(
                             vc,
@@ -6512,6 +6544,40 @@ mod tests {
     use super::*;
 
     // ── Who holds a running Vessel (finding 6) ──────────────────────
+
+    /// E-1 (b), 2026-11-29.  A request refused as fenced does not kill the
+    /// agent at once: its refusal is on its way, and the agent has
+    /// FENCED_GRACE to read it and exit by itself (E3's line F: told, and
+    /// logged).  A stop asked for kills at once; a promotion's grace is
+    /// unchanged.  Before, a fence asked for the stop itself: kill at once.
+    #[test]
+    fn a_fenced_agent_is_killed_only_after_its_grace() {
+        let now = std::time::Instant::now();
+        let ago = |d: Duration| now.checked_sub(d).expect("a monotonic clock this old");
+        assert!(!kill_due(false, None, None, now), "nothing asked");
+        assert!(
+            kill_due(true, None, None, now),
+            "a stop asked for kills at once"
+        );
+        assert!(
+            !kill_due(false, None, Some(now), now),
+            "a fence seen just now leaves the agent its reply"
+        );
+        assert!(!kill_due(false, None, Some(ago(FENCED_GRACE / 2)), now));
+        assert!(
+            kill_due(false, None, Some(ago(FENCED_GRACE)), now),
+            "the grace is over"
+        );
+        assert!(!kill_due(false, Some(ago(PROMOTED_GRACE / 2)), None, now));
+        assert!(
+            kill_due(false, Some(ago(PROMOTED_GRACE)), None, now),
+            "promotion unchanged"
+        );
+        assert!(
+            kill_due(true, None, Some(now), now),
+            "a stop asked for during a fence's grace"
+        );
+    }
 
     /// D&D 6 (d), 2026-11-27.  The watch answers a fence only: another
     /// Warden holding the Vessel, or a holding newer than the run's own.
