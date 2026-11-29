@@ -1,7 +1,11 @@
-# Taso specs
+# Taso design history
 
-The documents the code cites. Module docs refer to them as "v0.4 §n" and
-"v1.0 §n".
+The plans Taso was built from, and the amendments made while building
+it. They are kept as the record of how Taso came to be and why; much of
+their detail is no longer how Taso works. What Taso is now is
+[`../architecture.md`](../architecture.md), and its rules clause by clause
+are [`../contracts.md`](../contracts.md). Module docs still cite these
+documents as "v0.4 §n" and "v1.0 §n", for the reasoning behind a rule.
 
 | Document | Status | What it is |
 |---|---|---|
@@ -21,7 +25,8 @@ behaviour. The last tree with ZFS is the tag `last-with-zfs`.
 
 ## Where the code goes beyond or differs from the specs
 
-The specs are frozen; these are the decisions made while building. Each
+The specs are frozen; these are the decisions made while building, up to
+the contracts spec, which records every later one. Each
 is the code's behaviour and should be read as an amendment. Numbers refer
 to the decision lists in the session handoffs.
 
