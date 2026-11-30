@@ -36,12 +36,17 @@
 //!   asked for meanwhile is kept and started once the request is answered;
 //!   a close asks the request to stop ([`Jobs::stop_requested`]) and is
 //!   carried out once it has.
-//! - **Unusable** (2026-11-30).  A Vessel whose log failed under a request
-//!   or a run refuses everything after (D96's latch); kept open it would
-//!   refuse for good.  After each request and each run the owner asks
-//!   [`Hold::usable`]: if not, it closes the Vessel, and the next request
-//!   or run opens it anew, with the full recovery, as every start did
-//!   before the owner.
+//! - **Kept or not** (2026-11-30).  After each request and each run the
+//!   owner asks [`Hold::keep`] whether the Vessel stays open.  Not one
+//!   whose log failed under the request or the run: it refuses everything
+//!   after (D96's latch), and kept open it would refuse for good.  And not
+//!   one its Hold has no reason to keep (the Warden's: a Vessel its sources
+//!   do not list, A-4 (a)).  The owner closes such a Vessel, and the next
+//!   request or run opens it anew, with the full recovery, as every start
+//!   did before the owner.
+//! - **A wait with an end.**  [`Owner::ask_within`] gives up waiting after
+//!   a time; the request stays in its place and is still answered, to
+//!   nobody (D78: the same request, sent again, is answered the same).
 //! - **Fenced** (D113).  A run that ends fenced, or a holding found lost,
 //!   closes the Vessel; from then on every request is refused as fenced and
 //!   no run starts.
@@ -106,26 +111,31 @@ pub enum Refusal<'a, E> {
 
 /// Why a run did not start.
 #[derive(Debug, PartialEq, Eq)]
-pub enum NotRun {
-    /// The Vessel could not be opened; the error, said.
-    OpenFailed(String),
+pub enum NotRun<E> {
+    /// The Vessel could not be opened; the error of that open.
+    OpenFailed(E),
     /// The Vessel is fenced (D113).
     Fenced,
     /// Whether this Warden still holds the Vessel could not be learnt; the
-    /// error, said.
-    HoldingUnknown(String),
+    /// error of asking.
+    HoldingUnknown(E),
     /// Its agent runs already.
     Running,
     /// The owner has been closed.
     Closed,
 }
 
+/// The owner did not answer in the time [`Owner::ask_within`] was given.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TimedOut;
+
 /// What an owner does to its Vessel.  The Warden's implementation opens and
 /// recovers it on the block log, serves its requests through its log and
 /// ledger, and runs its agent under runc; a test's stands in.
 pub trait Hold: Send + Sync + Sized + 'static {
-    /// The opened Vessel.
-    type Vessel: Send + 'static;
+    /// The opened Vessel.  It is made by the owner's thread and never
+    /// leaves it.
+    type Vessel: 'static;
     /// A request about the Vessel.
     type Req: Send + 'static;
     /// Its answer.
@@ -161,10 +171,10 @@ pub trait Hold: Send + Sync + Sized + 'static {
     /// Whether the run ended because another Warden holds the Vessel (D113).
     fn fenced(out: &Self::RunOut) -> bool;
 
-    /// Whether the open Vessel can go on being used: false once its log
-    /// has failed and it refuses everything (D96).  Asked after each
-    /// request and each run.
-    fn usable(&self, vessel: &Self::Vessel) -> bool;
+    /// Whether the open Vessel stays open: false once its log has failed
+    /// and it refuses everything (D96), or when nothing asks for it to be
+    /// kept.  Asked after each request and each run.
+    fn keep(&self, vessel: &Self::Vessel) -> bool;
 
     /// Close the open Vessel.
     fn close(&self, vessel: Self::Vessel);
@@ -184,7 +194,7 @@ impl<R> Replier<R> {
 }
 
 /// Where a run's outcome goes.
-type RunReply<H> = Sender<Result<<H as Hold>::RunOut, NotRun>>;
+type RunReply<H> = Sender<Result<<H as Hold>::RunOut, NotRun<<H as Hold>::Error>>>;
 
 enum Msg<H: Hold> {
     Ask(H::Req, Sender<H::Reply>),
@@ -334,8 +344,23 @@ impl<H: Hold> Owner<H> {
         rx.recv().ok()
     }
 
+    /// Ask the owner and wait at most `wait` for its answer: `Err` if that
+    /// time passed.  The request keeps its place and is still answered, to
+    /// nobody; the same request, sent again, is a second request.
+    pub fn ask_within(&self, req: H::Req, wait: Duration) -> Result<Option<H::Reply>, TimedOut> {
+        let (tx, rx) = mpsc::channel();
+        if self.tx.send(Msg::Ask(req, tx)).is_err() {
+            return Ok(None);
+        }
+        match rx.recv_timeout(wait) {
+            Ok(r) => Ok(Some(r)),
+            Err(RecvTimeoutError::Disconnected) => Ok(None),
+            Err(RecvTimeoutError::Timeout) => Err(TimedOut),
+        }
+    }
+
     /// Run the agent until it exits or `stop` is requested; how it ended.
-    pub fn run(&self, stop: Stop) -> Result<H::RunOut, NotRun> {
+    pub fn run(&self, stop: Stop) -> Result<H::RunOut, NotRun<H::Error>> {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Msg::Run(stop, tx)).is_err() {
             return Err(NotRun::Closed);
@@ -344,6 +369,11 @@ impl<H: Hold> Owner<H> {
             Ok(r) => r,
             Err(_) => Err(NotRun::Closed),
         }
+    }
+
+    /// Whether `other` is a handle to this same owner.
+    pub fn is(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
     }
 
     /// Where the owner is now.
@@ -411,10 +441,10 @@ impl<H: Hold> Inner<H> {
         self.set(State::Fenced);
     }
 
-    /// The Vessel can no longer be used: closed, and opened anew by what
-    /// needs it next.
-    fn close_if_unusable(&mut self) {
-        if self.vessel.as_ref().is_some_and(|v| !self.hold.usable(v)) {
+    /// The Vessel is not kept: closed, and opened anew by what needs it
+    /// next.
+    fn close_unless_kept(&mut self) {
+        if self.vessel.as_ref().is_some_and(|v| !self.hold.keep(v)) {
             if let Some(v) = self.vessel.take() {
                 self.hold.close(v);
             }
@@ -484,12 +514,12 @@ impl<H: Hold> Inner<H> {
             self.hold
                 .serve(self.vessel.as_mut().expect("opened"), req, &jobs)
         };
-        // Fenced, or closed as unusable, before the answer goes, so whoever
+        // Fenced, or closed as not kept, before the answer goes, so whoever
         // has the answer sees the owner as it is.
         if lost.get() {
             self.fence();
         } else {
-            self.close_if_unusable();
+            self.close_unless_kept();
         }
         let _ = tx.send(reply);
         let start = start.into_inner();
@@ -514,7 +544,7 @@ impl<H: Hold> Inner<H> {
         let now = match self.ensure(Opening::Run) {
             Ok(now) => now,
             Err(e) => {
-                let _ = tx.send(Err(NotRun::OpenFailed(e.to_string())));
+                let _ = tx.send(Err(NotRun::OpenFailed(e)));
                 return false;
             }
         };
@@ -525,7 +555,7 @@ impl<H: Hold> Inner<H> {
                 return false;
             }
             Check::Unknown(e) => {
-                let _ = tx.send(Err(NotRun::HoldingUnknown(e.to_string())));
+                let _ = tx.send(Err(NotRun::HoldingUnknown(e)));
                 return false;
             }
         }
@@ -545,7 +575,7 @@ impl<H: Hold> Inner<H> {
             self.fence();
         } else {
             self.set(State::Open);
-            self.close_if_unusable();
+            self.close_unless_kept();
         }
         let _ = tx.send(Ok(out));
         close.get()
@@ -585,8 +615,11 @@ mod tests {
 
     /// A request the stand-in serves until released: a verifier attempt.
     const LONG: u32 = 1000;
+    /// One that answers nothing meanwhile: an opening, a rebuild.
+    const SLOW: u32 = 1001;
 
-    /// A request that leaves the stand-in's Vessel unusable: its log failed.
+    /// A request after which the stand-in's Vessel is not kept: its log
+    /// failed.
     const BREAKS: u32 = 999;
 
     /// What the stand-in's holding check answers.
@@ -677,12 +710,16 @@ mod tests {
         }
 
         fn serve(&self, v: &mut Vec<u32>, req: u32, jobs: &Jobs<'_, Self>) -> Rep {
-            if req == LONG {
+            if req == LONG || req == SLOW {
                 if let Some(tx) = self.long_started.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
                 while !self.counts.release.load(Ordering::SeqCst) && !jobs.stop_requested() {
-                    jobs.answer_within(v, Duration::from_millis(5));
+                    if req == LONG {
+                        jobs.answer_within(v, Duration::from_millis(5));
+                    } else {
+                        thread::sleep(Duration::from_millis(5));
+                    }
                 }
                 v.push(req);
                 return Rep::Served(req, "long");
@@ -711,7 +748,7 @@ mod tests {
             *out
         }
 
-        fn usable(&self, v: &Vec<u32>) -> bool {
+        fn keep(&self, v: &Vec<u32>) -> bool {
             !v.contains(&BREAKS)
         }
 
@@ -743,11 +780,11 @@ mod tests {
         s
     }
 
+    /// A thread that asked for a run, and what the run answered.
+    type RunThread = thread::JoinHandle<Result<bool, NotRun<String>>>;
+
     /// Start a run on its own thread and return once the run has begun.
-    fn start_run(
-        counts: &Arc<Counts>,
-        run_as: RunAs,
-    ) -> (Owner<Stand>, Stop, thread::JoinHandle<Result<bool, NotRun>>) {
+    fn start_run(counts: &Arc<Counts>, run_as: RunAs) -> (Owner<Stand>, Stop, RunThread) {
         let (tx, rx) = mpsc::channel();
         let stand = Stand::new(counts.clone(), run_as);
         *stand.started.lock().unwrap() = Some(tx);
@@ -1016,11 +1053,11 @@ mod tests {
     }
 
     #[test]
-    fn a_vessel_left_unusable_by_a_request_is_closed_and_opened_anew() {
+    fn a_vessel_not_kept_after_a_request_is_closed_and_opened_anew() {
         let (o, counts) = owner(RunAs::UntilStopped);
         assert_eq!(o.ask(1), Some(Rep::Served(1, "open")));
         assert_eq!(o.ask(BREAKS), Some(Rep::Served(BREAKS, "open")));
-        assert_eq!(o.state(), State::Closed, "not kept open unusable");
+        assert_eq!(o.state(), State::Closed, "not kept");
         assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
         assert_eq!(o.ask(2), Some(Rep::Served(2, "open")));
         assert_eq!(o.state(), State::Open);
@@ -1029,17 +1066,45 @@ mod tests {
     }
 
     #[test]
-    fn a_vessel_left_unusable_by_a_run_is_closed_and_opened_anew() {
+    fn a_vessel_not_kept_after_a_run_is_closed_and_opened_anew() {
         let counts = Arc::new(Counts::default());
         let (o, stop, run) = start_run(&counts, RunAs::UntilStopped);
         assert_eq!(o.ask(BREAKS), Some(Rep::Served(BREAKS, "running")));
         stop.request();
         assert_eq!(run.join().unwrap(), Ok(false));
-        assert_eq!(o.state(), State::Closed, "not kept open unusable");
+        assert_eq!(o.state(), State::Closed, "not kept");
         assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
         assert_eq!(o.ask(2), Some(Rep::Served(2, "open")));
         assert_eq!(counts.opens.load(Ordering::SeqCst), 2, "opened anew");
         o.close();
+    }
+
+    #[test]
+    fn a_wait_with_an_end_gives_up_and_the_request_is_still_served() {
+        let counts = Arc::new(Counts::default());
+        let (o, stop, run) = start_run(&counts, RunAs::UntilStopped);
+        // The run answers within its 5 ms step.
+        assert_eq!(
+            o.ask_within(7, Duration::from_secs(5)),
+            Ok(Some(Rep::Served(7, "running")))
+        );
+        stop.request();
+        assert_eq!(run.join().unwrap(), Ok(false));
+        // A long request has the owner: the next one is not answered in
+        // time, keeps its place, and is served after it.
+        let (ltx, lrx) = mpsc::channel();
+        let stand = Stand::new(counts.clone(), RunAs::UntilStopped);
+        *stand.long_started.lock().unwrap() = Some(ltx);
+        let o = Owner::spawn("t", stand).unwrap();
+        let o2 = o.clone();
+        let long = thread::spawn(move || o2.ask(SLOW));
+        lrx.recv_timeout(Duration::from_secs(5)).expect("started");
+        assert_eq!(o.ask_within(8, Duration::from_millis(30)), Err(TimedOut));
+        counts.release.store(true, Ordering::SeqCst);
+        assert_eq!(long.join().unwrap(), Some(Rep::Served(SLOW, "long")));
+        assert_eq!(o.ask(9), Some(Rep::Served(9, "open")));
+        o.close();
+        assert_eq!(o.ask_within(1, Duration::from_millis(30)), Ok(None));
     }
 
     #[test]
@@ -1071,6 +1136,16 @@ mod tests {
         );
         assert_eq!(o.state(), State::Closed);
         assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_handle_knows_its_own_owner() {
+        let (a, _) = owner(RunAs::UntilStopped);
+        let (b, _) = owner(RunAs::UntilStopped);
+        assert!(a.is(&a.clone()));
+        assert!(!a.is(&b));
+        a.close();
+        b.close();
     }
 
     #[test]
