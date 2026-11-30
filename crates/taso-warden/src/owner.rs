@@ -36,6 +36,12 @@
 //!   asked for meanwhile is kept and started once the request is answered;
 //!   a close asks the request to stop ([`Jobs::stop_requested`]) and is
 //!   carried out once it has.
+//! - **Unusable** (2026-11-30).  A Vessel whose log failed under a request
+//!   or a run refuses everything after (D96's latch); kept open it would
+//!   refuse for good.  After each request and each run the owner asks
+//!   [`Hold::usable`]: if not, it closes the Vessel, and the next request
+//!   or run opens it anew, with the full recovery, as every start did
+//!   before the owner.
 //! - **Fenced** (D113).  A run that ends fenced, or a holding found lost,
 //!   closes the Vessel; from then on every request is refused as fenced and
 //!   no run starts.
@@ -154,6 +160,11 @@ pub trait Hold: Send + Sync + Sized + 'static {
 
     /// Whether the run ended because another Warden holds the Vessel (D113).
     fn fenced(out: &Self::RunOut) -> bool;
+
+    /// Whether the open Vessel can go on being used: false once its log
+    /// has failed and it refuses everything (D96).  Asked after each
+    /// request and each run.
+    fn usable(&self, vessel: &Self::Vessel) -> bool;
 
     /// Close the open Vessel.
     fn close(&self, vessel: Self::Vessel);
@@ -400,6 +411,17 @@ impl<H: Hold> Inner<H> {
         self.set(State::Fenced);
     }
 
+    /// The Vessel can no longer be used: closed, and opened anew by what
+    /// needs it next.
+    fn close_if_unusable(&mut self) {
+        if self.vessel.as_ref().is_some_and(|v| !self.hold.usable(v)) {
+            if let Some(v) = self.vessel.take() {
+                self.hold.close(v);
+            }
+            self.set(State::Closed);
+        }
+    }
+
     /// The holding check (S4-a), on a Vessel opened before now.
     fn check(&mut self, opened_now: bool) -> Check<H::Error> {
         if opened_now {
@@ -462,10 +484,12 @@ impl<H: Hold> Inner<H> {
             self.hold
                 .serve(self.vessel.as_mut().expect("opened"), req, &jobs)
         };
-        // Fenced before the answer goes, so whoever has the answer sees the
-        // owner fenced.
+        // Fenced, or closed as unusable, before the answer goes, so whoever
+        // has the answer sees the owner as it is.
         if lost.get() {
             self.fence();
+        } else {
+            self.close_if_unusable();
         }
         let _ = tx.send(reply);
         let start = start.into_inner();
@@ -521,6 +545,7 @@ impl<H: Hold> Inner<H> {
             self.fence();
         } else {
             self.set(State::Open);
+            self.close_if_unusable();
         }
         let _ = tx.send(Ok(out));
         close.get()
@@ -560,6 +585,9 @@ mod tests {
 
     /// A request the stand-in serves until released: a verifier attempt.
     const LONG: u32 = 1000;
+
+    /// A request that leaves the stand-in's Vessel unusable: its log failed.
+    const BREAKS: u32 = 999;
 
     /// What the stand-in's holding check answers.
     const HELD: usize = 0;
@@ -681,6 +709,10 @@ mod tests {
 
         fn fenced(out: &bool) -> bool {
             *out
+        }
+
+        fn usable(&self, v: &Vec<u32>) -> bool {
+            !v.contains(&BREAKS)
         }
 
         fn close(&self, _v: Vec<u32>) {
@@ -981,6 +1013,33 @@ mod tests {
         assert_eq!(o.ask(9), Some(Rep::Fenced));
         o.close();
         assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_vessel_left_unusable_by_a_request_is_closed_and_opened_anew() {
+        let (o, counts) = owner(RunAs::UntilStopped);
+        assert_eq!(o.ask(1), Some(Rep::Served(1, "open")));
+        assert_eq!(o.ask(BREAKS), Some(Rep::Served(BREAKS, "open")));
+        assert_eq!(o.state(), State::Closed, "not kept open unusable");
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(o.ask(2), Some(Rep::Served(2, "open")));
+        assert_eq!(o.state(), State::Open);
+        assert_eq!(counts.opens.load(Ordering::SeqCst), 2, "opened anew");
+        o.close();
+    }
+
+    #[test]
+    fn a_vessel_left_unusable_by_a_run_is_closed_and_opened_anew() {
+        let counts = Arc::new(Counts::default());
+        let (o, stop, run) = start_run(&counts, RunAs::UntilStopped);
+        assert_eq!(o.ask(BREAKS), Some(Rep::Served(BREAKS, "running")));
+        stop.request();
+        assert_eq!(run.join().unwrap(), Ok(false));
+        assert_eq!(o.state(), State::Closed, "not kept open unusable");
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(o.ask(2), Some(Rep::Served(2, "open")));
+        assert_eq!(counts.opens.load(Ordering::SeqCst), 2, "opened anew");
+        o.close();
     }
 
     #[test]
