@@ -1423,6 +1423,12 @@ impl<L: Layers> Chronicle<L> {
         self.health == Health::Fenced
     }
 
+    /// True once an operation's outcome is unknown: every later one is
+    /// refused until the Chronicle is opened again (see the module docs).
+    pub fn is_poisoned(&self) -> bool {
+        self.health == Health::Poisoned
+    }
+
     // ── internals ───────────────────────────────────────────────────
 
     /// Close a full segment and start the next at its tail.  Only called
