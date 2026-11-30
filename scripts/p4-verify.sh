@@ -522,10 +522,14 @@ config 1 "$W/n5.json" \
     "$(vessel s2 14 "$(runtime_json 1 50 Scratch)")" \
     "$(vessel s3 15 "$(runtime_json 4 1000 Scratch)")" \
     "$(vessel q 16 "$(runtime_json 60 1000)")"
+# The waiting list's line for s3: s3 is listed, so its owner keeps it open
+# after its agent exits (D115) and its verifier is run on the open Vessel;
+# a Vessel that was closed is opened for it.
+N5_LIST='\] s3: (its verifier is run here by the waiting list|opened here to run its verifier)'
 rm -f "$W/out/11-n5.watch"
 (
     for _ in $(seq 1800); do
-        if grep -q '\] s3: opened here to run its verifier' "$W/out/11-n5.err" 2>/dev/null; then
+        if grep -Eq "$N5_LIST" "$W/out/11-n5.err" 2>/dev/null; then
             if grep -q '^q: ' "$W/out/11-n5.out" 2>/dev/null; then echo "after q" >"$W/out/11-n5.watch"
             else echo "while q runs" >"$W/out/11-n5.watch"; fi
             exit 0
@@ -540,8 +544,8 @@ wait "$WATCH_PID" 2>/dev/null || true
 expect "exit 0" is "$RC" 0
 expect "s1 finished Exit { code: 0 }" is "$(finished 11-n5 s1)" "Exit { code: 0 }"
 expect "s2 finished Exit { code: 0 }" is "$(finished 11-n5 s2)" "Exit { code: 0 }"
-expect "s3 opened by the waiting list once" is "$(count 11-n5.err '\] s3: opened here to run its verifier')" 1
-expect "s3 opened while q still runs (no restart, not the end's settle)" is "$(cat "$W/out/11-n5.watch" 2>/dev/null)" "while q runs"
+expect "s3's verifier run by the waiting list once" is "$(grep -Ec "$N5_LIST" "$W/out/11-n5.err" || true)" 1
+expect "s3's verifier run while q still runs (no restart, not the end's settle)" is "$(cat "$W/out/11-n5.watch" 2>/dev/null)" "while q runs"
 expect "s3 finished Exit { code: 0 }" is "$(finished 11-n5 s3)" "Exit { code: 0 }"
 expect "no a- datasets left" is "$(candidates_left)" 0
 
