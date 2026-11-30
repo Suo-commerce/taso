@@ -13,18 +13,37 @@
 //!
 //! - **One opening.**  The Vessel is opened by [`Hold::open`], the one
 //!   opening and recovery step (D115 step 5), the first time anything needs
-//!   it, and stays open (A-4 (a)) until it is closed.  An open that fails
-//!   leaves it closed and is tried again by the next request.
+//!   it, and stays open (A-4 (a)) until it is closed.  The opening is told
+//!   what needs it ([`Opening`]): a run, or the request itself, since one
+//!   request opens differently (only the TTL pass may open a Vessel whose
+//!   purge is committed, to finish it, §6.7).  An open that fails leaves it
+//!   closed and is tried again by the next request.
 //! - **States** ([`State`]): closed, open, running, fenced.
 //! - **In order.**  Requests are answered one at a time, in the order they
 //!   came.  While the agent runs they reach the run through [`Jobs`], which
 //!   the run drains between the agent's own requests.
-//! - **Fenced** (D113).  A run that ends fenced closes the Vessel; from
-//!   then on every request is refused as fenced and no run starts.
+//! - **Still held** (S4-a, 2026-11-30).  A Vessel kept open between runs
+//!   holds the epoch of its opening, and nothing watches it while no agent
+//!   runs.  So before the owner serves a request, or starts a run, on a
+//!   Vessel opened earlier, it asks [`Hold::holding`]: held elsewhere now,
+//!   the owner closes the Vessel and it is fenced; the coordinator unable
+//!   to say, that request is refused and the Vessel stays open.  Not asked
+//!   right after an opening, which has just taken the holding.
+//! - **A long request** (S4-b, 2026-11-30).  A request that takes long (a
+//!   verifier attempt on a Vessel no agent runs) answers the requests that
+//!   come meanwhile between its own steps, through
+//!   [`Jobs::answer_within`], each after the same holding check.  A run
+//!   asked for meanwhile is kept and started once the request is answered;
+//!   a close asks the request to stop ([`Jobs::stop_requested`]) and is
+//!   carried out once it has.
+//! - **Fenced** (D113).  A run that ends fenced, or a holding found lost,
+//!   closes the Vessel; from then on every request is refused as fenced and
+//!   no run starts.
 //! - **Closed** by [`Owner::close`] (the Vessel is no longer listed, or the
 //!   Warden stops): an open Vessel is closed once and the thread ends; a
 //!   close that comes while the agent runs stops the run first.
 
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -45,6 +64,28 @@ pub enum State {
     Fenced,
 }
 
+/// What needs the Vessel opened.
+#[derive(Debug)]
+pub enum Opening<'a, Q> {
+    /// A run of its agent.
+    Run,
+    /// This request.
+    Ask(&'a Q),
+}
+
+/// Whether this Warden still holds an open Vessel at the epoch it opened
+/// it at (S4-a).
+#[derive(Debug)]
+pub enum Holding<E> {
+    /// It does.
+    Current,
+    /// Another Warden, or a newer holding, has it; the [`Hold`] has said
+    /// why in the Warden's log.
+    Lost,
+    /// The coordinator could not say.
+    Unknown(E),
+}
+
 /// Why the owner did not hand a request to its Vessel.
 #[derive(Debug)]
 pub enum Refusal<'a, E> {
@@ -52,6 +93,9 @@ pub enum Refusal<'a, E> {
     OpenFailed(&'a E),
     /// The Vessel is fenced (D113).
     Fenced,
+    /// Whether this Warden still holds the Vessel could not be learnt; the
+    /// Vessel stays open, and the request may be sent again.
+    HoldingUnknown(&'a E),
 }
 
 /// Why a run did not start.
@@ -61,6 +105,9 @@ pub enum NotRun {
     OpenFailed(String),
     /// The Vessel is fenced (D113).
     Fenced,
+    /// Whether this Warden still holds the Vessel could not be learnt; the
+    /// error, said.
+    HoldingUnknown(String),
     /// Its agent runs already.
     Running,
     /// The owner has been closed.
@@ -70,7 +117,7 @@ pub enum NotRun {
 /// What an owner does to its Vessel.  The Warden's implementation opens and
 /// recovers it on the block log, serves its requests through its log and
 /// ledger, and runs its agent under runc; a test's stands in.
-pub trait Hold: Send + Sync + 'static {
+pub trait Hold: Send + Sync + Sized + 'static {
     /// The opened Vessel.
     type Vessel: Send + 'static;
     /// A request about the Vessel.
@@ -79,24 +126,31 @@ pub trait Hold: Send + Sync + 'static {
     type Reply: Send + 'static;
     /// How a run ended.
     type RunOut: Send + 'static;
-    /// Why an open failed.
+    /// Why an open, or the holding check, failed.
     type Error: std::fmt::Display + Send + 'static;
 
-    /// The one opening and recovery step (D115 step 5).
-    fn open(&self) -> Result<Self::Vessel, Self::Error>;
+    /// The one opening and recovery step (D115 step 5), for what needs it.
+    fn open(&self, by: Opening<'_, Self::Req>) -> Result<Self::Vessel, Self::Error>;
 
-    /// Answer `req` on the open Vessel, no agent running.
-    fn serve(&self, vessel: &mut Self::Vessel, req: Self::Req) -> Self::Reply;
+    /// Whether this Warden still holds the open Vessel (S4-a).  Says why in
+    /// the Warden's log when the answer is [`Holding::Lost`].
+    fn holding(&self, vessel: &Self::Vessel) -> Holding<Self::Error>;
+
+    /// Answer `req` on the open Vessel, no agent running.  A request that
+    /// takes long answers those that come meanwhile with
+    /// [`Jobs::answer_within`] between its steps, and stops early when
+    /// [`Jobs::stop_requested`].
+    fn serve(
+        &self,
+        vessel: &mut Self::Vessel,
+        req: Self::Req,
+        jobs: &Jobs<'_, Self>,
+    ) -> Self::Reply;
 
     /// Run the agent until it exits or `stop` is requested.  Requests that
     /// come meanwhile are in `jobs`: the run answers them between the
-    /// agent's own requests.
-    fn run(
-        &self,
-        vessel: &mut Self::Vessel,
-        stop: &Stop,
-        jobs: &Jobs<'_, Self::Req, Self::Reply, Self::RunOut>,
-    ) -> Self::RunOut;
+    /// agent's own requests ([`Jobs::try_next`], [`Jobs::next_within`]).
+    fn run(&self, vessel: &mut Self::Vessel, stop: &Stop, jobs: &Jobs<'_, Self>) -> Self::RunOut;
 
     /// Whether the run ended because another Warden holds the Vessel (D113).
     fn fenced(out: &Self::RunOut) -> bool;
@@ -118,22 +172,38 @@ impl<R> Replier<R> {
     }
 }
 
-enum Msg<Q, R, O> {
-    Ask(Q, Sender<R>),
-    Run(Stop, Sender<Result<O, NotRun>>),
+/// Where a run's outcome goes.
+type RunReply<H> = Sender<Result<<H as Hold>::RunOut, NotRun>>;
+
+enum Msg<H: Hold> {
+    Ask(H::Req, Sender<H::Reply>),
+    Run(Stop, RunReply<H>),
     Close,
 }
 
-/// The requests that came while the agent runs, for the run to answer.
-pub struct Jobs<'a, Q, R, O> {
-    rx: &'a Receiver<Msg<Q, R, O>>,
-    stop: &'a Stop,
-    close: &'a std::cell::Cell<bool>,
+/// What a request being served keeps for the owner.
+struct Serving<'a, H: Hold> {
+    hold: &'a H,
+    /// A run asked for meanwhile, started once the request is answered.
+    start: &'a RefCell<Option<(Stop, RunReply<H>)>>,
+    /// The holding was found lost meanwhile: the Vessel is closed once the
+    /// request is answered.
+    lost: &'a Cell<bool>,
 }
 
-impl<Q, R, O> Jobs<'_, Q, R, O> {
+/// The requests that came while the agent runs, or while a long request is
+/// served, for it to answer.
+pub struct Jobs<'a, H: Hold> {
+    rx: &'a Receiver<Msg<H>>,
+    stop: &'a Stop,
+    close: &'a Cell<bool>,
+    /// `Some` while a request is served, `None` while the agent runs.
+    serving: Option<Serving<'a, H>>,
+}
+
+impl<H: Hold> Jobs<'_, H> {
     /// The next request, if one has come; does not wait.
-    pub fn try_next(&self) -> Option<(Q, Replier<R>)> {
+    pub fn try_next(&self) -> Option<(H::Req, Replier<H::Reply>)> {
         loop {
             match self.rx.try_recv() {
                 Ok(m) => {
@@ -147,20 +217,60 @@ impl<Q, R, O> Jobs<'_, Q, R, O> {
     }
 
     /// The next request, waiting at most `wait` for one.
-    pub fn next_within(&self, wait: Duration) -> Option<(Q, Replier<R>)> {
+    pub fn next_within(&self, wait: Duration) -> Option<(H::Req, Replier<H::Reply>)> {
         match self.rx.recv_timeout(wait) {
             Ok(m) => self.take(m).or_else(|| self.try_next()),
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => None,
         }
     }
 
-    /// A request goes to the run; a second run is refused; a close stops
-    /// the run and is carried out after it.
-    fn take(&self, m: Msg<Q, R, O>) -> Option<(Q, Replier<R>)> {
+    /// Whether a close has asked the run, or the long request, to stop.
+    pub fn stop_requested(&self) -> bool {
+        self.stop.requested()
+    }
+
+    /// While a long request is served: wait at most `wait` for the next
+    /// request and answer it as the owner would (the holding checked
+    /// first, S4-a).  Whether one was answered.  While the agent runs it
+    /// answers nothing: the run answers through its own session.
+    pub fn answer_within(&self, vessel: &mut H::Vessel, wait: Duration) -> bool {
+        let Some(s) = &self.serving else {
+            return false;
+        };
+        let Some((req, replier)) = self.next_within(wait) else {
+            return false;
+        };
+        let reply = if s.lost.get() {
+            s.hold.refused(Refusal::Fenced)
+        } else {
+            match s.hold.holding(vessel) {
+                Holding::Current => s.hold.serve(vessel, req, self),
+                Holding::Lost => {
+                    s.lost.set(true);
+                    s.hold.refused(Refusal::Fenced)
+                }
+                Holding::Unknown(e) => s.hold.refused(Refusal::HoldingUnknown(&e)),
+            }
+        };
+        replier.send(reply);
+        true
+    }
+
+    /// A request goes to the run or the request; a run asked for while a
+    /// request is served is kept for after it, and while the agent runs is
+    /// refused; a close asks for a stop and is carried out after.
+    fn take(&self, m: Msg<H>) -> Option<(H::Req, Replier<H::Reply>)> {
         match m {
             Msg::Ask(q, tx) => Some((q, Replier(tx))),
-            Msg::Run(_, tx) => {
-                let _ = tx.send(Err(NotRun::Running));
+            Msg::Run(stop, tx) => {
+                match &self.serving {
+                    Some(s) if s.start.borrow().is_none() => {
+                        *s.start.borrow_mut() = Some((stop, tx));
+                    }
+                    _ => {
+                        let _ = tx.send(Err(NotRun::Running));
+                    }
+                }
                 None
             }
             Msg::Close => {
@@ -174,7 +284,7 @@ impl<Q, R, O> Jobs<'_, Q, R, O> {
 
 /// The handle to one Vessel's owner.  Clones share the owner.
 pub struct Owner<H: Hold> {
-    tx: Sender<Msg<H::Req, H::Reply, H::RunOut>>,
+    tx: Sender<Msg<H>>,
     state: Arc<Mutex<State>>,
     thread: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -241,94 +351,220 @@ impl<H: Hold> Owner<H> {
     }
 }
 
-fn set(state: &Mutex<State>, s: State) {
-    *state.lock().unwrap_or_else(|p| p.into_inner()) = s;
+/// What the holding check before a request or a run says to do.
+enum Check<E> {
+    Go,
+    Fenced,
+    Unknown(E),
 }
 
-fn owner_loop<H: Hold>(
+/// The owner's thread and what it has.
+struct Inner<H: Hold> {
     hold: H,
-    rx: Receiver<Msg<H::Req, H::Reply, H::RunOut>>,
+    rx: Receiver<Msg<H>>,
     state: Arc<Mutex<State>>,
-) {
-    let mut vessel: Option<H::Vessel> = None;
-    let mut fenced = false;
+    vessel: Option<H::Vessel>,
+    fenced: bool,
+}
 
-    // Open the Vessel if it is not open: `Ok` with it, or the open's error.
-    let ensure = |vessel: &mut Option<H::Vessel>, state: &Mutex<State>| -> Result<(), H::Error> {
-        if vessel.is_none() {
-            match hold.open() {
-                Ok(v) => {
-                    *vessel = Some(v);
-                    set(state, State::Open);
-                }
-                Err(e) => {
-                    set(state, State::Closed);
-                    return Err(e);
-                }
+impl<H: Hold> Inner<H> {
+    fn set(&self, s: State) {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = s;
+    }
+
+    /// Open the Vessel if it is not open: whether it was opened now, or the
+    /// open's error.
+    fn ensure(&mut self, by: Opening<'_, H::Req>) -> Result<bool, H::Error> {
+        if self.vessel.is_some() {
+            return Ok(false);
+        }
+        match self.hold.open(by) {
+            Ok(v) => {
+                self.vessel = Some(v);
+                self.set(State::Open);
+                Ok(true)
+            }
+            Err(e) => {
+                self.set(State::Closed);
+                Err(e)
             }
         }
-        Ok(())
+    }
+
+    /// Another Warden holds the Vessel: closed, and fenced from now on.
+    fn fence(&mut self) {
+        if let Some(v) = self.vessel.take() {
+            self.hold.close(v);
+        }
+        self.fenced = true;
+        self.set(State::Fenced);
+    }
+
+    /// The holding check (S4-a), on a Vessel opened before now.
+    fn check(&mut self, opened_now: bool) -> Check<H::Error> {
+        if opened_now {
+            return Check::Go;
+        }
+        match self.hold.holding(self.vessel.as_ref().expect("opened")) {
+            Holding::Current => Check::Go,
+            Holding::Lost => {
+                self.fence();
+                Check::Fenced
+            }
+            Holding::Unknown(e) => Check::Unknown(e),
+        }
+    }
+
+    /// Answer one request; whether the owner is to end.
+    fn ask(&mut self, req: H::Req, tx: Sender<H::Reply>) -> bool {
+        let refuse = |hold: &H, why| {
+            let _ = tx.send(hold.refused(why));
+        };
+        if self.fenced {
+            refuse(&self.hold, Refusal::Fenced);
+            return false;
+        }
+        let now = match self.ensure(Opening::Ask(&req)) {
+            Ok(now) => now,
+            Err(e) => {
+                refuse(&self.hold, Refusal::OpenFailed(&e));
+                return false;
+            }
+        };
+        match self.check(now) {
+            Check::Go => {}
+            Check::Fenced => {
+                refuse(&self.hold, Refusal::Fenced);
+                return false;
+            }
+            Check::Unknown(e) => {
+                refuse(&self.hold, Refusal::HoldingUnknown(&e));
+                return false;
+            }
+        }
+        let (stop, close, start, lost) = (
+            Stop::new(),
+            Cell::new(false),
+            RefCell::new(None),
+            Cell::new(false),
+        );
+        let reply = {
+            let jobs = Jobs {
+                rx: &self.rx,
+                stop: &stop,
+                close: &close,
+                serving: Some(Serving {
+                    hold: &self.hold,
+                    start: &start,
+                    lost: &lost,
+                }),
+            };
+            self.hold
+                .serve(self.vessel.as_mut().expect("opened"), req, &jobs)
+        };
+        // Fenced before the answer goes, so whoever has the answer sees the
+        // owner fenced.
+        if lost.get() {
+            self.fence();
+        }
+        let _ = tx.send(reply);
+        let start = start.into_inner();
+        if close.get() {
+            if let Some((_, t)) = start {
+                let _ = t.send(Err(NotRun::Closed));
+            }
+            return true;
+        }
+        match start {
+            Some((stop, t)) => self.run(stop, t),
+            None => false,
+        }
+    }
+
+    /// Run the agent; whether the owner is to end.
+    fn run(&mut self, stop: Stop, tx: RunReply<H>) -> bool {
+        if self.fenced {
+            let _ = tx.send(Err(NotRun::Fenced));
+            return false;
+        }
+        let now = match self.ensure(Opening::Run) {
+            Ok(now) => now,
+            Err(e) => {
+                let _ = tx.send(Err(NotRun::OpenFailed(e.to_string())));
+                return false;
+            }
+        };
+        match self.check(now) {
+            Check::Go => {}
+            Check::Fenced => {
+                let _ = tx.send(Err(NotRun::Fenced));
+                return false;
+            }
+            Check::Unknown(e) => {
+                let _ = tx.send(Err(NotRun::HoldingUnknown(e.to_string())));
+                return false;
+            }
+        }
+        self.set(State::Running);
+        let close = Cell::new(false);
+        let out = {
+            let jobs = Jobs {
+                rx: &self.rx,
+                stop: &stop,
+                close: &close,
+                serving: None,
+            };
+            self.hold
+                .run(self.vessel.as_mut().expect("opened"), &stop, &jobs)
+        };
+        if H::fenced(&out) {
+            self.fence();
+        } else {
+            self.set(State::Open);
+        }
+        let _ = tx.send(Ok(out));
+        close.get()
+    }
+}
+
+fn owner_loop<H: Hold>(hold: H, rx: Receiver<Msg<H>>, state: Arc<Mutex<State>>) {
+    let mut inner = Inner {
+        hold,
+        rx,
+        state,
+        vessel: None,
+        fenced: false,
     };
-
-    while let Ok(msg) = rx.recv() {
-        match msg {
-            Msg::Ask(req, tx) => {
-                let reply = if fenced {
-                    hold.refused(Refusal::Fenced)
-                } else {
-                    match ensure(&mut vessel, &state) {
-                        Ok(()) => hold.serve(vessel.as_mut().expect("opened"), req),
-                        Err(e) => hold.refused(Refusal::OpenFailed(&e)),
-                    }
-                };
-                let _ = tx.send(reply);
-            }
-            Msg::Run(stop, tx) => {
-                if fenced {
-                    let _ = tx.send(Err(NotRun::Fenced));
-                    continue;
-                }
-                if let Err(e) = ensure(&mut vessel, &state) {
-                    let _ = tx.send(Err(NotRun::OpenFailed(e.to_string())));
-                    continue;
-                }
-                set(&state, State::Running);
-                let close = std::cell::Cell::new(false);
-                let jobs = Jobs {
-                    rx: &rx,
-                    stop: &stop,
-                    close: &close,
-                };
-                let out = hold.run(vessel.as_mut().expect("opened"), &stop, &jobs);
-                if H::fenced(&out) {
-                    if let Some(v) = vessel.take() {
-                        hold.close(v);
-                    }
-                    fenced = true;
-                    set(&state, State::Fenced);
-                } else {
-                    set(&state, State::Open);
-                }
-                let _ = tx.send(Ok(out));
-                if close.get() {
-                    break;
-                }
-            }
-            Msg::Close => break,
+    while let Ok(msg) = inner.rx.recv() {
+        let end = match msg {
+            Msg::Ask(req, tx) => inner.ask(req, tx),
+            Msg::Run(stop, tx) => inner.run(stop, tx),
+            Msg::Close => true,
+        };
+        if end {
+            break;
         }
     }
-    if let Some(v) = vessel.take() {
-        hold.close(v);
+    if let Some(v) = inner.vessel.take() {
+        inner.hold.close(v);
     }
-    if !fenced {
-        set(&state, State::Closed);
+    if !inner.fenced {
+        inner.set(State::Closed);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// A request the stand-in serves until released: a verifier attempt.
+    const LONG: u32 = 1000;
+
+    /// What the stand-in's holding check answers.
+    const HELD: usize = 0;
+    const LOST: usize = 1;
+    const UNKNOWN: usize = 2;
 
     /// A Vessel that counts what is done to it.
     #[derive(Default)]
@@ -336,6 +572,14 @@ mod tests {
         opens: AtomicUsize,
         closes: AtomicUsize,
         fail_opens: AtomicUsize,
+        /// [`HELD`], [`LOST`] or [`UNKNOWN`].
+        holding: AtomicUsize,
+        /// Holding checks asked.
+        checks: AtomicUsize,
+        /// Ends a [`LONG`] request.
+        release: AtomicBool,
+        /// What each opening was for.
+        openings: Mutex<Vec<String>>,
     }
 
     /// What a stand-in run does.
@@ -352,6 +596,8 @@ mod tests {
         run_as: RunAs,
         /// Told when a run has started.
         started: Mutex<Option<Sender<()>>>,
+        /// Told when a [`LONG`] request has started.
+        long_started: Mutex<Option<Sender<()>>>,
     }
 
     impl Stand {
@@ -360,6 +606,7 @@ mod tests {
                 counts,
                 run_as,
                 started: Mutex::new(None),
+                long_started: Mutex::new(None),
             }
         }
     }
@@ -369,6 +616,7 @@ mod tests {
         Served(u32, &'static str),
         OpenFailed(String),
         Fenced,
+        HoldingUnknown(String),
     }
 
     impl Hold for Stand {
@@ -378,7 +626,11 @@ mod tests {
         type RunOut = bool;
         type Error = String;
 
-        fn open(&self) -> Result<Vec<u32>, String> {
+        fn open(&self, by: Opening<'_, u32>) -> Result<Vec<u32>, String> {
+            self.counts.openings.lock().unwrap().push(match by {
+                Opening::Run => "run".to_string(),
+                Opening::Ask(q) => format!("ask {q}"),
+            });
             if self.counts.fail_opens.load(Ordering::SeqCst) > 0 {
                 self.counts.fail_opens.fetch_sub(1, Ordering::SeqCst);
                 return Err("store unreadable".into());
@@ -387,12 +639,31 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn serve(&self, v: &mut Vec<u32>, req: u32) -> Rep {
+        fn holding(&self, _v: &Vec<u32>) -> Holding<String> {
+            self.counts.checks.fetch_add(1, Ordering::SeqCst);
+            match self.counts.holding.load(Ordering::SeqCst) {
+                HELD => Holding::Current,
+                LOST => Holding::Lost,
+                _ => Holding::Unknown("coordinator unreachable".into()),
+            }
+        }
+
+        fn serve(&self, v: &mut Vec<u32>, req: u32, jobs: &Jobs<'_, Self>) -> Rep {
+            if req == LONG {
+                if let Some(tx) = self.long_started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                while !self.counts.release.load(Ordering::SeqCst) && !jobs.stop_requested() {
+                    jobs.answer_within(v, Duration::from_millis(5));
+                }
+                v.push(req);
+                return Rep::Served(req, "long");
+            }
             v.push(req);
             Rep::Served(req, "open")
         }
 
-        fn run(&self, v: &mut Vec<u32>, stop: &Stop, jobs: &Jobs<'_, u32, Rep, bool>) -> bool {
+        fn run(&self, v: &mut Vec<u32>, stop: &Stop, jobs: &Jobs<'_, Self>) -> bool {
             if let Some(tx) = self.started.lock().unwrap().take() {
                 let _ = tx.send(());
             }
@@ -420,6 +691,7 @@ mod tests {
             match why {
                 Refusal::OpenFailed(e) => Rep::OpenFailed(e.clone()),
                 Refusal::Fenced => Rep::Fenced,
+                Refusal::HoldingUnknown(e) => Rep::HoldingUnknown(e.clone()),
             }
         }
     }
@@ -428,6 +700,15 @@ mod tests {
         let counts = Arc::new(Counts::default());
         let o = Owner::spawn("t", Stand::new(counts.clone(), run_as)).unwrap();
         (o, counts)
+    }
+
+    /// A stop already asked for: a run a test expects refused returns at
+    /// once if it is let through, so a broken rule fails the test instead
+    /// of hanging it.
+    fn stopped() -> Stop {
+        let s = Stop::new();
+        s.request();
+        s
     }
 
     /// Start a run on its own thread and return once the run has begun.
@@ -445,6 +726,24 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("the run started");
         (o, stop, run)
+    }
+
+    /// An owner serving a [`LONG`] request on its own thread, returned once
+    /// the request has begun; and a receiver told when a run starts.
+    fn start_long(
+        counts: &Arc<Counts>,
+    ) -> (Owner<Stand>, thread::JoinHandle<Option<Rep>>, Receiver<()>) {
+        let (ltx, lrx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::channel();
+        let stand = Stand::new(counts.clone(), RunAs::UntilStopped);
+        *stand.long_started.lock().unwrap() = Some(ltx);
+        *stand.started.lock().unwrap() = Some(rtx);
+        let o = Owner::spawn("t", stand).unwrap();
+        let o2 = o.clone();
+        let long = thread::spawn(move || o2.ask(LONG));
+        lrx.recv_timeout(Duration::from_secs(5))
+            .expect("the long request started");
+        (o, long, rrx)
     }
 
     #[test]
@@ -468,6 +767,18 @@ mod tests {
     }
 
     #[test]
+    fn the_opening_is_told_what_needs_it() {
+        let (o, counts) = owner(RunAs::Fenced);
+        o.ask(3);
+        o.close();
+        let (o, c2) = owner(RunAs::Fenced);
+        let _ = o.run(stopped());
+        o.close();
+        assert_eq!(*counts.openings.lock().unwrap(), vec!["ask 3".to_string()]);
+        assert_eq!(*c2.openings.lock().unwrap(), vec!["run".to_string()]);
+    }
+
+    #[test]
     fn a_failed_open_refuses_and_is_tried_again_by_the_next_request() {
         let (o, counts) = owner(RunAs::UntilStopped);
         counts.fail_opens.store(1, Ordering::SeqCst);
@@ -483,9 +794,73 @@ mod tests {
         let (o, counts) = owner(RunAs::UntilStopped);
         counts.fail_opens.store(1, Ordering::SeqCst);
         assert_eq!(
-            o.run(Stop::new()),
+            o.run(stopped()),
             Err(NotRun::OpenFailed("store unreadable".into()))
         );
+        o.close();
+    }
+
+    #[test]
+    fn the_holding_is_checked_before_each_request_but_not_right_after_the_opening() {
+        let (o, counts) = owner(RunAs::UntilStopped);
+        assert_eq!(o.ask(1), Some(Rep::Served(1, "open")));
+        assert_eq!(
+            counts.checks.load(Ordering::SeqCst),
+            0,
+            "the opening has just taken the holding"
+        );
+        assert_eq!(o.ask(2), Some(Rep::Served(2, "open")));
+        assert_eq!(o.ask(3), Some(Rep::Served(3, "open")));
+        assert_eq!(counts.checks.load(Ordering::SeqCst), 2);
+        o.close();
+    }
+
+    #[test]
+    fn a_vessel_held_elsewhere_is_closed_and_fenced_at_the_next_request() {
+        let (o, counts) = owner(RunAs::UntilStopped);
+        assert_eq!(o.ask(1), Some(Rep::Served(1, "open")));
+        counts.holding.store(LOST, Ordering::SeqCst);
+        assert_eq!(o.ask(2), Some(Rep::Fenced), "nothing served on it");
+        assert_eq!(o.state(), State::Fenced);
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(o.run(stopped()), Err(NotRun::Fenced));
+        assert_eq!(o.ask(3), Some(Rep::Fenced));
+        assert_eq!(counts.opens.load(Ordering::SeqCst), 1, "never opened again");
+        o.close();
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_holding_that_cannot_be_learnt_refuses_the_request_and_keeps_the_vessel_open() {
+        let (o, counts) = owner(RunAs::UntilStopped);
+        assert_eq!(o.ask(1), Some(Rep::Served(1, "open")));
+        counts.holding.store(UNKNOWN, Ordering::SeqCst);
+        assert_eq!(
+            o.ask(2),
+            Some(Rep::HoldingUnknown("coordinator unreachable".into()))
+        );
+        assert_eq!(o.state(), State::Open);
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 0);
+        counts.holding.store(HELD, Ordering::SeqCst);
+        assert_eq!(o.ask(3), Some(Rep::Served(3, "open")));
+        assert_eq!(counts.opens.load(Ordering::SeqCst), 1, "the same opening");
+        o.close();
+    }
+
+    #[test]
+    fn a_run_on_a_vessel_opened_before_checks_the_holding_too() {
+        let (o, counts) = owner(RunAs::UntilStopped);
+        assert_eq!(o.ask(1), Some(Rep::Served(1, "open")));
+        counts.holding.store(UNKNOWN, Ordering::SeqCst);
+        assert_eq!(
+            o.run(stopped()),
+            Err(NotRun::HoldingUnknown("coordinator unreachable".into()))
+        );
+        assert_eq!(o.state(), State::Open);
+        counts.holding.store(LOST, Ordering::SeqCst);
+        assert_eq!(o.run(stopped()), Err(NotRun::Fenced));
+        assert_eq!(o.state(), State::Fenced);
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
         o.close();
     }
 
@@ -508,7 +883,7 @@ mod tests {
     fn a_second_run_while_running_is_refused() {
         let counts = Arc::new(Counts::default());
         let (o, stop, run) = start_run(&counts, RunAs::UntilStopped);
-        assert_eq!(o.run(Stop::new()), Err(NotRun::Running));
+        assert_eq!(o.run(stopped()), Err(NotRun::Running));
         stop.request();
         assert_eq!(run.join().unwrap(), Ok(false));
         o.close();
@@ -517,7 +892,7 @@ mod tests {
     #[test]
     fn a_fenced_run_closes_the_vessel_and_refuses_everything_after() {
         let (o, counts) = owner(RunAs::Fenced);
-        assert_eq!(o.run(Stop::new()), Ok(true));
+        assert_eq!(o.run(stopped()), Ok(true));
         assert_eq!(o.state(), State::Fenced);
         assert_eq!(
             counts.closes.load(Ordering::SeqCst),
@@ -525,10 +900,86 @@ mod tests {
             "closed once, at the fence"
         );
         assert_eq!(o.ask(1), Some(Rep::Fenced));
-        assert_eq!(o.run(Stop::new()), Err(NotRun::Fenced));
+        assert_eq!(o.run(stopped()), Err(NotRun::Fenced));
         assert_eq!(counts.opens.load(Ordering::SeqCst), 1, "never opened again");
         o.close();
         assert_eq!(o.state(), State::Fenced, "a close keeps saying fenced");
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn requests_during_a_long_request_are_answered_between_its_steps() {
+        let counts = Arc::new(Counts::default());
+        let (o, long, _runs) = start_long(&counts);
+        assert_eq!(o.ask(7), Some(Rep::Served(7, "open")));
+        assert_eq!(o.ask(8), Some(Rep::Served(8, "open")));
+        assert_eq!(
+            counts.checks.load(Ordering::SeqCst),
+            2,
+            "each checked the holding first"
+        );
+        counts.release.store(true, Ordering::SeqCst);
+        assert_eq!(long.join().unwrap(), Some(Rep::Served(LONG, "long")));
+        assert_eq!(o.state(), State::Open);
+        assert_eq!(counts.opens.load(Ordering::SeqCst), 1);
+        o.close();
+    }
+
+    #[test]
+    fn a_run_asked_for_during_a_long_request_starts_after_it() {
+        let counts = Arc::new(Counts::default());
+        let (o, long, runs) = start_long(&counts);
+        let stop = Stop::new();
+        let (o2, s2) = (o.clone(), stop.clone());
+        let run = thread::spawn(move || o2.run(s2));
+        assert!(
+            runs.recv_timeout(Duration::from_millis(100)).is_err(),
+            "no run while the long request is served"
+        );
+        assert_eq!(o.state(), State::Open);
+        counts.release.store(true, Ordering::SeqCst);
+        assert_eq!(long.join().unwrap(), Some(Rep::Served(LONG, "long")));
+        runs.recv_timeout(Duration::from_secs(5))
+            .expect("the run started after it");
+        assert_eq!(o.state(), State::Running);
+        stop.request();
+        assert_eq!(run.join().unwrap(), Ok(false));
+        o.close();
+    }
+
+    #[test]
+    fn a_close_during_a_long_request_stops_it_and_refuses_a_waiting_run() {
+        let counts = Arc::new(Counts::default());
+        let (o, long, runs) = start_long(&counts);
+        let o2 = o.clone();
+        let run = thread::spawn(move || o2.run(stopped()));
+        thread::sleep(Duration::from_millis(30));
+        o.close();
+        assert_eq!(
+            long.join().unwrap(),
+            Some(Rep::Served(LONG, "long")),
+            "the long request was asked to stop and answered"
+        );
+        assert_eq!(run.join().unwrap(), Err(NotRun::Closed));
+        assert!(runs.try_recv().is_err(), "the run never started");
+        assert_eq!(o.state(), State::Closed);
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_holding_lost_during_a_long_request_fences_the_vessel_after_it() {
+        let counts = Arc::new(Counts::default());
+        let (o, long, _runs) = start_long(&counts);
+        counts.holding.store(LOST, Ordering::SeqCst);
+        assert_eq!(o.ask(7), Some(Rep::Fenced));
+        assert_eq!(o.ask(8), Some(Rep::Fenced), "not asked again: lost");
+        assert_eq!(counts.checks.load(Ordering::SeqCst), 1);
+        counts.release.store(true, Ordering::SeqCst);
+        assert_eq!(long.join().unwrap(), Some(Rep::Served(LONG, "long")));
+        assert_eq!(o.state(), State::Fenced);
+        assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
+        assert_eq!(o.ask(9), Some(Rep::Fenced));
+        o.close();
         assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
     }
 
@@ -540,7 +991,7 @@ mod tests {
         assert_eq!(o.state(), State::Closed);
         assert_eq!(counts.closes.load(Ordering::SeqCst), 1);
         assert_eq!(o.ask(2), None, "nobody answers after the close");
-        assert_eq!(o.run(Stop::new()), Err(NotRun::Closed));
+        assert_eq!(o.run(stopped()), Err(NotRun::Closed));
         o.close();
         assert_eq!(
             counts.closes.load(Ordering::SeqCst),
