@@ -5648,7 +5648,10 @@ impl Node {
         opener: Opener,
     ) -> Result<Opened, DaemonError> {
         let (mut vessel, start, verdict, rebuilt_here) = match vc {
-            Some(vc) => self.start(vc)?,
+            Some(vc) => {
+                let _t = crate::timing::span("start.open");
+                self.start(vc)?
+            }
             None => self.open_by_id(id, who, opener)?,
         };
         self.say(who, format_args!("dataset {}", vessel.dataset()));
@@ -6059,6 +6062,13 @@ impl Node {
         // The decider waits for this run, and this run for an open of the
         // decider's (D74).
         let _slot = self.hold_for_run(*vc.id().as_bytes());
+        // What a start costs, for the bench's table: `start.total` from
+        // here, with the Vessel's slot taken, to the agent's thread being
+        // started (runc's own start is not in it); `start.open` is step 1
+        // alone (found, opened, born or reborn; in `open_and_recover`).  A
+        // start that ends before its agent (refused, stopped) is recorded
+        // up to where it ended.
+        let start_total = crate::timing::span("start.total");
         let id = vc.id();
         let Opened {
             mut vessel,
@@ -6244,6 +6254,7 @@ impl Node {
                 })
                 .map_err(io("a thread to run the agent"))?
         };
+        drop(start_total);
 
         // A stop kills the container from here, whatever the Field loop is
         // doing; the agent's connection then closes and the loop ends as on
