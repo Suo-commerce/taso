@@ -3834,6 +3834,14 @@ struct Opened {
     settled: Settled,
 }
 
+/// Who opens a Vessel, where it changes the opening: only the TTL pass may
+/// open a Vessel whose purge is committed, to finish it (§6.3, §6.7).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opener {
+    FinishPurge,
+    Other,
+}
+
 /// Whose lines an opening logs: a run's entry, or a Vessel by id.
 enum Who<'a> {
     Entry(&'a VesselConf),
@@ -4672,13 +4680,16 @@ impl Node {
                 }
                 Err(None) => continue,
             };
-            let mut vessel = match self.open_and_recover(id, None, &Who::Id(&label)) {
-                Ok(o) => o.vessel,
-                Err(e) => {
-                    log(format!("purge: opening it: {e}"));
-                    continue;
-                }
-            };
+            // The TTL pass purges this Vessel, or finishes its committed
+            // purge (§6.7): a committed purge does not refuse the open.
+            let mut vessel =
+                match self.open_and_recover(id, None, &Who::Id(&label), Opener::FinishPurge) {
+                    Ok(o) => o.vessel,
+                    Err(e) => {
+                        log(format!("purge: opening it: {e}"));
+                        continue;
+                    }
+                };
             let packs = match self.packs(id) {
                 Ok(p) => p,
                 Err(e) => {
@@ -4819,7 +4830,7 @@ impl Node {
             Err(Some(_)) => return None, // running: its session runs it
             Err(None) => return Some(now + QUEUE_BUSY), // the decider or a start has it
         };
-        let mut vessel = match self.open_and_recover(id, None, &Who::Id(&label)) {
+        let mut vessel = match self.open_and_recover(id, None, &Who::Id(&label), Opener::Other) {
             Ok(o) => o.vessel,
             Err(e) => {
                 log(format!("verifier: opening it: {e}"));
@@ -5014,7 +5025,7 @@ impl Node {
             return Err((why, job));
         }
         let label = id_hex(id);
-        let mut opened = match self.open_and_recover(id, None, &Who::Id(&label)) {
+        let mut opened = match self.open_and_recover(id, None, &Who::Id(&label), Opener::Other) {
             Ok(o) => o,
             Err(e) => return Err((format!("opening Vessel {label}: {e}"), job)),
         };
@@ -5626,16 +5637,19 @@ impl Node {
     /// child's files adopted.  What only a config entry asks for (a
     /// configured Candidate or promotion, forks waiting for their sender)
     /// is done only with `vc`.  Before rev. 42 the decider, a waiting
-    /// verifier and the TTL pass each did a part of this.
+    /// verifier and the TTL pass each did a part of this.  A Vessel whose
+    /// purge is committed is refused, but to `Opener::FinishPurge`: the TTL
+    /// pass opens it to finish that purge (§6.3, §6.7).
     fn open_and_recover(
         &self,
         id: ChronicleId,
         vc: Option<&VesselConf>,
         who: &Who<'_>,
+        opener: Opener,
     ) -> Result<Opened, DaemonError> {
         let (mut vessel, start, verdict, rebuilt_here) = match vc {
             Some(vc) => self.start(vc)?,
-            None => self.open_by_id(id, who)?,
+            None => self.open_by_id(id, who, opener)?,
         };
         self.say(who, format_args!("dataset {}", vessel.dataset()));
         let birth_turn = match vessel.last_seal() {
@@ -5956,16 +5970,20 @@ impl Node {
     }
 
     /// Open a Vessel by id (D115's find step without an entry): never a
-    /// purged one (§6.5); only one this Warden holds with its state here;
+    /// purged one (§6.5) but to finish its purge; only one this Warden
+    /// holds with its state here;
     /// rebuilt first if behind its log (D99); a Template-born one's
     /// interrupted Birth finished (§5.6).
     fn open_by_id(
         &self,
         id: ChronicleId,
         who: &Who<'_>,
+        opener: Opener,
     ) -> Result<(Vessel<BlkLayers>, Start, Verdict, bool), DaemonError> {
-        if let Some(why) = self.purged_at(id)? {
-            return Err(DaemonError::Refused(why));
+        if opener != Opener::FinishPurge {
+            if let Some(why) = self.purged_at(id)? {
+                return Err(DaemonError::Refused(why));
+            }
         }
         self.mine_here(id).map_err(DaemonError::Refused)?;
         let (mut vessel, verdict, rebuilt) =
@@ -6050,7 +6068,7 @@ impl Node {
             start,
             verdict,
             settled,
-        } = self.open_and_recover(id, Some(vc), &Who::Entry(vc))?;
+        } = self.open_and_recover(id, Some(vc), &Who::Entry(vc), Opener::Other)?;
         // The holding this run is: another one at the coordinator is a
         // fence (finding 6).
         let held_at = vessel.chronicle().epoch();
