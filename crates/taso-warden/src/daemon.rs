@@ -119,6 +119,22 @@
 //! start rolls the state back to the last Seal.  Each Vessel says whether its
 //! agent is started again after it exits ([`Restart`], `"restart"`).
 //!
+//! # One owner per Vessel
+//!
+//! Every Vessel on this node has one owner in the Warden (spec D115,
+//! [`crate::owner`], [`WardenHold`]): a thread that alone opens it, runs
+//! its agent and does what the decider socket, the verifiers' waiting
+//! list and the TTL pass ask about it, one request after the other.  The
+//! steps above are its opening ([`Node::open_and_recover`]) and its run
+//! ([`Node::run_open`]).  A Vessel a source lists stays open after its
+//! opening, under one epoch, whether or not its agent runs; before each
+//! later start of its agent the owner does steps 2 to 4 again on the open
+//! Vessel ([`Node::recover`]).  A Vessel no source lists is opened for a
+//! request and closed after it.  Before an owner does anything on a
+//! Vessel opened earlier, with no agent running, it asks the coordinator
+//! whether this Warden still holds it; held elsewhere, the owner closes it
+//! and refuses from then on (fenced, D113).
+//!
 //! # Not yet
 //!
 //! - Successions from a config entry (forks are: [`ForkConf`], and forks
@@ -160,6 +176,7 @@ use crate::chronicle::{Claim, LayerError, Recovery};
 use crate::coordinator::{Coord, CoordError};
 use crate::effects::{Effects, Mode};
 use crate::field::{serve_vessel, AfterSeal, Branches, FieldSocket, ServeEvent, Session};
+use crate::owner::{self, Hold, Holding, Jobs, NotRun, Opening, Owner, Refusal};
 use crate::pack::{PackPublisher, Packs};
 use crate::quiesce::Watch;
 use crate::rebirth::{Reborn, Rebuilt};
@@ -2217,32 +2234,34 @@ impl crate::field::Nominations<BlkLayers> for NodeNominations<'_, '_, '_> {
 }
 
 /// The session's work between requests: the attempts (D68) and the
-/// decider's jobs for this Vessel (D74).
-struct NodeTick<'n, 's, 'e> {
+/// requests its owner was asked for this Vessel while it runs (D74, D115).
+struct NodeTick<'n, 's, 'e, 'j> {
     node: &'n Node,
     verif: &'n std::cell::RefCell<Verifications<'s, 'e>>,
-    jobs: std::sync::mpsc::Receiver<Job>,
+    jobs: &'n Jobs<'j, WardenHold>,
 }
 
-impl crate::field::Tick<BlkLayers> for NodeTick<'_, '_, '_> {
+impl crate::field::Tick<BlkLayers> for NodeTick<'_, '_, '_, '_> {
     fn tick(&mut self, vessel: &mut Vessel<BlkLayers>, mut effects: Option<&mut Effects>) {
         self.verif.borrow_mut().tick(vessel);
-        while let Ok(job) = self.jobs.try_recv() {
-            let verdict = matches!(job, Job::Verdict(..));
+        while let Some((job, done)) = self.jobs.try_next() {
+            let look = job.may_leave_attempts();
             self.node.do_job(vessel, effects.as_deref_mut(), job);
+            done.send(Ok(()));
             // A Never closes, a Sanction commits: nothing more to attempt
             // may be the case; a look is cheap.
-            if verdict {
+            if look {
                 self.verif.borrow_mut().want();
             }
         }
     }
 }
 
-/// What the decider socket asks of a Vessel's session (D74).
-enum Job {
-    /// Its pending Candidates (D73).
-    Pending(std::sync::mpsc::Sender<Result<Vec<PendingItem>, String>>),
+/// What a Vessel's owner is asked (D115): by the decider socket (D74), the
+/// verifiers' waiting list (N5a) and the TTL pass (§6.7).  The owner
+/// answers that the job was done, or why it was not handed to the Vessel;
+/// what the job found goes to the sender it carries.
+pub(crate) enum Job {
     /// A verdict, its `request_id` checked.
     Verdict(
         Box<VerdictRequest>,
@@ -2258,33 +2277,48 @@ enum Job {
         Peer,
         std::sync::mpsc::Sender<Result<crate::decidesrv::Ruled, String>>,
     ),
+    /// The verifiers' waiting list (N5a): run its attempts, the first with
+    /// the slot taken for it.  Answered with when to look at it again.
+    Attempts(VerifierSlot, std::sync::mpsc::Sender<Option<Instant>>),
+    /// The TTL pass (§6.7): purge it, or finish its committed purge.  What
+    /// that did is said in the Warden's log.
+    Purge,
+}
+
+impl Job {
+    /// Whether the Vessel's attempts are worth a look after it: a verdict
+    /// closes or sanctions a Candidate, the waiting list has one to start.
+    fn may_leave_attempts(&self) -> bool {
+        matches!(self, Job::Verdict(..) | Job::Attempts(..))
+    }
 }
 
 /// A Vessel's held proposals, in op order, and its last accepted Seal.
 type HeldProposals = (Vec<taso_core::decider::ProposalItem>, Option<Lsn>);
 
-/// Who has a Vessel on this node, for the decider (D74).
-enum DSlot {
-    /// Being opened, run without a session yet, closed, or open for the
-    /// decider.
+/// Why [`Node::ask`] did not hand a job to a Vessel.
+enum NotAsked {
+    /// Its owner says why: it could not be opened here, it is fenced, or
+    /// whether this Warden still holds it could not be asked.
+    Refused(String),
+    /// Its owner did not come to it in the time given.  The job keeps its
+    /// place and is still done.
     Busy,
-    /// Its session runs: jobs go to its thread.
-    Running(std::sync::mpsc::Sender<Job>),
 }
 
-/// A Vessel's slot, held until dropped.
-struct SlotGuard<'n> {
-    node: &'n Node,
-    id: [u8; 16],
+/// A Vessel's owner on this node, and the entry it is listed with.
+struct OwnerEntry {
+    owner: Owner<WardenHold>,
+    listed: Listed,
 }
 
-impl Drop for SlotGuard<'_> {
-    fn drop(&mut self) {
-        self.node.slots().remove(&self.id);
-    }
-}
+/// The source's entry a Vessel is listed with, if any: set by its run
+/// ([`Node::run_vessel_until`]) and, for a configured Vessel, from the
+/// start.  A listed Vessel is kept open (A-4 (a)).
+type Listed = Arc<std::sync::Mutex<Option<VesselConf>>>;
 
-/// How long a decider request waits for a running session to take it.
+/// How long a decider request waits for a Vessel's owner to do it: a
+/// running session between two of its agent's requests, an opening.
 const SESSION_WAIT: Duration = Duration::from_secs(30);
 
 /// The decider socket's side of a node (D73, D74).
@@ -2323,26 +2357,14 @@ impl crate::decidesrv::Decide for NodeDecider {
             {
                 continue;
             }
-            match node.hold_for_decider(*id.as_bytes()) {
-                // Not running: the coordinator's list (no open).
-                Ok(_slot) => {
-                    items.extend(
-                        crate::verdict::pending(node.coord.as_ref(), id)
-                            .map_err(|e| format!("coordinator: {e}"))?,
-                    );
-                }
-                Err(Some(tx)) => match Node::ask_session(&tx, Job::Pending) {
-                    Ok(r) => items.extend(r?),
-                    // Its session is busy or ended: left out this time.
-                    Err(why) => eprintln!(
-                        "taso-wardend[{}] {}: pending: left out ({why})",
-                        node.config.warden.get(),
-                        id_hex(id)
-                    ),
-                },
-                // Being opened or closed: left out this time.
-                Err(None) => {}
-            }
+            // The coordinator's list, whether or not the Vessel runs:
+            // a running session answered from the same query (before
+            // rev. 42 it was asked through the session, and a busy one
+            // was left out of the list).
+            items.extend(
+                crate::verdict::pending(node.coord.as_ref(), id)
+                    .map_err(|e| format!("coordinator: {e}"))?,
+            );
         }
         Ok(items)
     }
@@ -2362,44 +2384,30 @@ impl crate::decidesrv::Decide for NodeDecider {
                 ))))
             }
         };
-        let job = |tx| Job::Verdict(Box::new(req.clone()), peer, tx);
-        match node.hold_for_decider(*id.as_bytes()) {
-            Ok(_slot) => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                match node.open_for(id, job(tx)) {
-                    Ok(()) => rx
-                        .recv()
-                        .map_err(|_| "the verdict was not answered".to_string())?,
-                    Err((why, _)) => Ok(VerdictAnswer::Retry(RetryReason::NotHere(why))),
-                }
-            }
-            Err(Some(tx)) => match Node::ask_session(&tx, job) {
-                Ok(r) => r,
-                // Taken but not answered in time: it may still be
-                // recorded, so the same request is to be sent again.
-                Err(why) if why == "timeout" => Ok(VerdictAnswer::Retry(RetryReason::Pending(format!(
-                    "the session of Vessel {} has not answered within {}s: send the same request again",
-                    id_hex(id),
-                    SESSION_WAIT.as_secs()
-                )))),
-                Err(why) => Ok(VerdictAnswer::Retry(RetryReason::NotHere(format!(
-                    "Vessel {}: {why}",
-                    id_hex(id)
-                )))),
-            },
-            Err(None) => Ok(VerdictAnswer::Retry(RetryReason::NotHere(format!(
-                "Vessel {} is being opened or closed on this node: ask again",
-                id_hex(id)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = Job::Verdict(Box::new(req.clone()), peer, tx);
+        match node.ask(id, job, Some(SESSION_WAIT)) {
+            Ok(()) => rx
+                .recv()
+                .map_err(|_| "the verdict was not answered".to_string())?,
+            // Not done in time: it may still be recorded, so the same
+            // request is to be sent again (D78).
+            Err(NotAsked::Busy) => Ok(VerdictAnswer::Retry(RetryReason::Pending(format!(
+                "Vessel {} has not answered within {}s: send the same request again",
+                id_hex(id),
+                SESSION_WAIT.as_secs()
             )))),
+            Err(NotAsked::Refused(why)) => Ok(VerdictAnswer::Retry(RetryReason::NotHere(why))),
         }
     }
 
-    /// Approve, Deny.  A running Vessel's session takes the decision
-    /// between two of its requests, through the effect engine it answers
-    /// its sender from.  A Vessel that is not running is opened under its
-    /// slot for a denial; an approval of it is refused (see
-    /// [`Node::do_job`]).  A session that does not answer in time may
-    /// still take it: the same request, sent again, is answered the same.
+    /// Approve, Deny, Resolve.  The Vessel's owner takes the decision in
+    /// its turn (D115): a running Vessel's session between two of its
+    /// requests, through the effect engine it answers its sender from; a
+    /// Vessel no agent runs on its open log, where a denial is recorded and
+    /// an approval refused (see [`Node::do_job`]).  An owner that does not
+    /// come to it in time may still take it: the same request, sent again,
+    /// is answered the same.
     fn decide(
         &self,
         vessel: ChronicleId,
@@ -2407,64 +2415,44 @@ impl crate::decidesrv::Decide for NodeDecider {
         ruling: &crate::decidesrv::Ruling,
         peer: Peer,
     ) -> Result<crate::decidesrv::Ruled, String> {
-        let node = &*self.0;
-        let job = |tx| Job::Decide(op, ruling.clone(), peer, tx);
-        match node.hold_for_decider(*vessel.as_bytes()) {
-            Ok(_slot) => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                match node.open_for(vessel, job(tx)) {
-                    Ok(()) => rx
-                        .recv()
-                        .map_err(|_| "the decision was not answered".to_string())?,
-                    Err((why, _)) => Err(why),
-                }
-            }
-            Err(Some(tx)) => match Node::ask_session(&tx, job) {
-                Ok(r) => r,
-                Err(why) if why == "timeout" => Err(format!(
-                    "the session of Vessel {} has not answered within {}s; it may still take the decision: send the same request again",
-                    id_hex(vessel),
-                    SESSION_WAIT.as_secs()
-                )),
-                Err(why) => Err(format!("Vessel {}: {why}: ask again", id_hex(vessel))),
-            },
-            Err(None) => Err(format!(
-                "Vessel {} is being opened or closed on this node: ask again",
-                id_hex(vessel)
+        let (tx, rx) = std::sync::mpsc::channel();
+        match self.0.ask(
+            vessel,
+            Job::Decide(op, ruling.clone(), peer, tx),
+            Some(SESSION_WAIT),
+        ) {
+            Ok(()) => rx
+                .recv()
+                .map_err(|_| "the decision was not answered".to_string())?,
+            Err(NotAsked::Busy) => Err(format!(
+                "Vessel {} has not answered within {}s; it may still take the decision: send the same request again",
+                id_hex(vessel),
+                SESSION_WAIT.as_secs()
             )),
+            Err(NotAsked::Refused(why)) => Err(why),
         }
     }
 
-    /// 4a.  A running Vessel's session answers from its own log, between
-    /// two of its requests, so the answer is never of a half-written
-    /// record.  A Vessel that is not running is read from its local log
-    /// under its slot (no run starts meanwhile), without opening it:
-    /// nothing is claimed and nothing recorded.  Whatever keeps the
-    /// Warden from answering is an error that says so, never an empty
-    /// list (rule R).
+    /// 4a.  The Vessel's owner answers from its open log in its turn
+    /// (D115): a running session between two of its requests, so the
+    /// answer is never of a half-written record.  A Vessel that is not
+    /// open is opened for it, as for any request (before rev. 42 its log
+    /// was read from disk without an opening).  Whatever keeps the Warden
+    /// from answering is an error that says so, never an empty list
+    /// (rule R).
     fn proposals(&self, vessel: ChronicleId) -> Result<HeldProposals, String> {
-        let node = &*self.0;
-        match node.hold_for_decider(*vessel.as_bytes()) {
-            Ok(_slot) => {
-                node.mine_here(vessel)?;
-                node.host()
-                    .read_log_of(vessel)
-                    .and_then(|log| log.held_proposals())
-                    .map_err(|e| format!("Vessel {}: its log cannot be read: {e}", id_hex(vessel)))
-            }
-            Err(Some(tx)) => match Node::ask_session(&tx, Job::Proposals) {
-                Ok(r) => r.map_err(|e| format!("Vessel {}: {e}", id_hex(vessel))),
-                Err(why) if why == "timeout" => Err(format!(
-                    "the session of Vessel {} has not answered within {}s: ask again",
-                    id_hex(vessel),
-                    SESSION_WAIT.as_secs()
-                )),
-                Err(why) => Err(format!("Vessel {}: {why}: ask again", id_hex(vessel))),
-            },
-            Err(None) => Err(format!(
-                "Vessel {} is being opened or closed on this node: ask again",
-                id_hex(vessel)
+        let (tx, rx) = std::sync::mpsc::channel();
+        match self.0.ask(vessel, Job::Proposals(tx), Some(SESSION_WAIT)) {
+            Ok(()) => rx
+                .recv()
+                .map_err(|_| format!("Vessel {}: its list was not answered", id_hex(vessel)))?
+                .map_err(|e| format!("Vessel {}: {e}", id_hex(vessel))),
+            Err(NotAsked::Busy) => Err(format!(
+                "Vessel {} has not answered within {}s: ask again",
+                id_hex(vessel),
+                SESSION_WAIT.as_secs()
             )),
+            Err(NotAsked::Refused(why)) => Err(why),
         }
     }
 }
@@ -2535,6 +2523,9 @@ const QUEUE_RETRY: Duration = Duration::from_secs(30);
 const QUEUE_BUSY: Duration = Duration::from_secs(1);
 /// The longest the list's worker sleeps without being woken.
 const QUEUE_TICK: Duration = Duration::from_secs(5);
+/// How long a Vessel's owner waits for a request between two looks at its
+/// running attempts, when no session ticks (S4-b).
+const ATTEMPT_STEP: Duration = Duration::from_millis(50);
 
 #[derive(Default)]
 struct QueueState {
@@ -3022,38 +3013,34 @@ impl<'s, 'e> Verifications<'s, 'e> {
         }
     }
 
-    /// Wait for the attempts still running and finish them.
-    fn drain(&mut self, vessel: &mut Vessel<BlkLayers>) {
-        // A Candidate nominated just before the agent exited may not have
-        // been looked at by a tick yet: launched now (D68, D82), so a run
-        // ends with every attempt it could start finished.
-        //
-        // An attempt that ends sets `want` (its slot is free), which says
-        // "look again", not "something waits": so after every end the
-        // Candidates are looked at again here, and `want` is left set
-        // only for one that truly could not start (no slot, a rerun's
-        // wait).  Without that last look the run handed itself to the
-        // waiting list after any attempt that ended in the drain, and the
-        // list's open closed an attempt left open (a failpoint, a panic)
-        // as interrupted and ran it again in the same Warden's life — up
-        // to the D88 cap, so the next start had none left (p4-verify 9b,
-        // 2026-11-06).  An attempt left open stays open until the next
-        // start, as before N5a.
-        loop {
-            while let Ok(d) = self.rx.try_recv() {
-                self.done(vessel, d);
-            }
-            if self.want {
-                self.launch(vessel);
-            }
-            if self.running.is_empty() {
-                break;
-            }
-            match self.rx.recv() {
-                Ok(d) => self.done(vessel, d),
-                Err(_) => break,
-            }
+    /// One step of waiting for the attempts still running: those that
+    /// have ended are finished, and what can start is started.  Whether
+    /// any still runs.  Its caller repeats it until none does, doing the
+    /// requests its owner is asked in between (a run's end,
+    /// [`Node::run_attempts`]).
+    ///
+    /// A Candidate nominated just before the agent exited may not have
+    /// been looked at by a tick yet: launched here (D68, D82), so a run
+    /// ends with every attempt it could start finished.
+    ///
+    /// An attempt that ends sets `want` (its slot is free), which says
+    /// "look again", not "something waits": so after every end the
+    /// Candidates are looked at again here, and `want` is left set only
+    /// for one that truly could not start (no slot, a rerun's wait).
+    /// Without that last look the run handed itself to the waiting list
+    /// after any attempt that ended here, and the list's open closed an
+    /// attempt left open (a failpoint, a panic) as interrupted and ran it
+    /// again in the same Warden's life — up to the D88 cap, so the next
+    /// start had none left (p4-verify 9b, 2026-11-06).  An attempt left
+    /// open stays open until the next start, as before N5a.
+    fn step(&mut self, vessel: &mut Vessel<BlkLayers>) -> bool {
+        while let Ok(d) = self.rx.try_recv() {
+            self.done(vessel, d);
         }
+        if self.want {
+            self.launch(vessel);
+        }
+        !self.running.is_empty()
     }
 }
 
@@ -3136,6 +3123,15 @@ impl<R: RuncRunner> Drop for RunningAgent<R> {
             let _ = stopper.join();
         }
     }
+}
+
+/// The TTL pass's line for a Vessel it does not purge while a fork of it
+/// lives on this node.
+fn live_fork_line(child: ChronicleId) -> String {
+    format!(
+        "purge: a fork of it, {}, lives on this node; checked again at the next pass",
+        id_hex(child)
+    )
 }
 
 /// The first Vessel of `children` that is a fork of `parent` and whose
@@ -3816,8 +3812,14 @@ pub struct Node {
     /// A failpoint of an attempt or a verdict to stop at (D70, §10.2
     /// row 8).
     attempt_failpoint: crate::attempt::Failpoint,
-    /// Who has each Vessel on this node, for the decider (D74).
-    decide_slots: std::sync::Mutex<std::collections::BTreeMap<[u8; 16], DSlot>>,
+    /// The owners of this node's Vessels, by id (D115): each made when
+    /// something first needs its Vessel ([`Node::owner_of`]).
+    owners: std::sync::Mutex<std::collections::BTreeMap<[u8; 16], OwnerEntry>>,
+    /// This node, for its owners' threads: set by [`Node::into_shared`].
+    this: std::sync::Weak<Node>,
+    /// Stand-ins for running sessions (tests of the decider's side).
+    #[cfg(test)]
+    sessions: std::sync::Mutex<std::collections::BTreeMap<[u8; 16], std::sync::mpsc::Sender<Job>>>,
 }
 
 /// What [`Node::open_and_recover`] leaves: the Vessel open and recovered,
@@ -3831,6 +3833,17 @@ struct Opened {
     unpublished: Option<(Position, String)>,
     start: Start,
     verdict: Verdict,
+    settled: Settled,
+}
+
+/// What [`Node::recover`] leaves of an open Vessel: its ledger open, its
+/// Seals' publisher, and what the reset did.
+struct Recovered {
+    effects: Effects,
+    publisher: SealPublisher,
+    /// The last Seal, if its publish failed: retried before the agent's
+    /// first effect.
+    unpublished: Option<(Position, String)>,
     settled: Settled,
 }
 
@@ -4293,7 +4306,20 @@ impl Node {
             reruns: Reruns::default(),
             verifier_limits: crate::verify::VerifierLimits::default(),
             attempt_failpoint: crate::attempt::no_failpoints(),
-            decide_slots: Default::default(),
+            owners: Default::default(),
+            this: std::sync::Weak::new(),
+            #[cfg(test)]
+            sessions: Default::default(),
+        })
+    }
+
+    /// This node, shared.  Its Vessels' owners (D115) are threads that
+    /// reach the node through this: a node that is not shared this way
+    /// opens no Vessel.
+    pub fn into_shared(self) -> Arc<Self> {
+        Arc::new_cyclic(|this| Self {
+            this: this.clone(),
+            ..self
         })
     }
 
@@ -4439,39 +4465,141 @@ impl Node {
         Ok(())
     }
 
-    fn slots(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<[u8; 16], DSlot>> {
-        self.decide_slots.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// A run's slot: waits while the decider has the Vessel open.
-    fn hold_for_run(&self, id: [u8; 16]) -> SlotGuard<'_> {
-        loop {
-            {
-                let mut slots = self.slots();
-                if let std::collections::btree_map::Entry::Vacant(e) = slots.entry(id) {
-                    e.insert(DSlot::Busy);
-                    return SlotGuard { node: self, id };
-                }
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// The decider's slot, or what has the Vessel: its session's jobs, or
-    /// `None` (busy).
-    fn hold_for_decider(
+    fn owners(
         &self,
-        id: [u8; 16],
-    ) -> Result<SlotGuard<'_>, Option<std::sync::mpsc::Sender<Job>>> {
-        let mut slots = self.slots();
-        match slots.get(&id) {
-            None => {
-                slots.insert(id, DSlot::Busy);
-                Ok(SlotGuard { node: self, id })
+    ) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<[u8; 16], OwnerEntry>> {
+        self.owners.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The owner of Vessel `id` (D115), made now if it has none: a thread
+    /// that alone touches the Vessel, for this Warden's life.  `entry` is
+    /// the source's entry of a run: the Vessel is listed with it from then
+    /// on, and kept open (A-4 (a)); a Vessel of the node's own config is
+    /// listed from the start.
+    ///
+    /// A run of a Vessel whose owner is fenced gets a new owner: the
+    /// supervisor starts a fenced Vessel again only once it was removed
+    /// from its source and listed again (D113), and that start decides as
+    /// any start does (refused naming the holder, or taken over).
+    fn owner_of(
+        &self,
+        id: ChronicleId,
+        entry: Option<&VesselConf>,
+    ) -> Result<Owner<WardenHold>, String> {
+        let mut owners = self.owners();
+        if let Some(e) = owners.get(id.as_bytes()) {
+            if entry.is_none() || e.owner.state() != owner::State::Fenced {
+                if let Some(vc) = entry {
+                    *e.listed.lock().unwrap_or_else(|p| p.into_inner()) = Some(vc.clone());
+                }
+                return Ok(e.owner.clone());
             }
-            Some(DSlot::Busy) => Err(None),
-            Some(DSlot::Running(tx)) => Err(Some(tx.clone())),
+            // Fenced: it holds nothing open, so its end is at once.
+            if let Some(old) = owners.remove(id.as_bytes()) {
+                old.owner.close();
+            }
         }
+        let listed: Listed = Arc::new(std::sync::Mutex::new(
+            entry
+                .or_else(|| self.config.vessels.iter().find(|vc| vc.id() == id))
+                .cloned(),
+        ));
+        let hold = WardenHold {
+            node: self.this.clone(),
+            id,
+            listed: listed.clone(),
+        };
+        let owner = Owner::spawn(&id_hex(id)[..8], hold)
+            .map_err(|e| format!("Vessel {}: no thread for its owner: {e}", id_hex(id)))?;
+        owners.insert(
+            *id.as_bytes(),
+            OwnerEntry {
+                owner: owner.clone(),
+                listed,
+            },
+        );
+        Ok(owner)
+    }
+
+    /// Hand `job` to the owner of Vessel `id` and wait until it is done
+    /// (at most `wait`, if set).  Done: what it found is in the sender the
+    /// job carries.
+    fn ask(&self, id: ChronicleId, job: Job, wait: Option<Duration>) -> Result<(), NotAsked> {
+        #[cfg(test)]
+        if let Some(tx) = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id.as_bytes())
+        {
+            return tx
+                .send(job)
+                .map_err(|_| NotAsked::Refused("the Vessel's run ended".into()));
+        }
+        // No owner is made for a Vessel with nothing on this node (a verdict
+        // names any Candidate's Vessel): refused as its opening would.
+        if !self.owners().contains_key(id.as_bytes()) && !self.host().dir_for(id).exists() {
+            return Err(NotAsked::Refused(format!(
+                "Vessel {} has no local log on this node",
+                id_hex(id)
+            )));
+        }
+        let owner = self.owner_of(id, None).map_err(NotAsked::Refused)?;
+        let answer = match wait {
+            Some(wait) => owner.ask_within(job, wait).map_err(|_| NotAsked::Busy)?,
+            None => owner.ask(job),
+        };
+        match answer {
+            Some(Ok(())) => Ok(()),
+            Some(Err(why)) => Err(NotAsked::Refused(why)),
+            None => {
+                self.forget_owner(id, &owner);
+                Err(NotAsked::Refused(format!(
+                    "Vessel {}: its owner on this node has ended (its purge ended, it panicked, or this Warden is stopping): ask again",
+                    id_hex(id)
+                )))
+            }
+        }
+    }
+
+    /// `owner` has ended without being closed by the node (a panic on its
+    /// thread took what it held open with it): it is forgotten, so what
+    /// needs the Vessel next gets a new owner, which opens it anew as after
+    /// a crash of that run.
+    fn forget_owner(&self, id: ChronicleId, owner: &Owner<WardenHold>) {
+        let mut owners = self.owners();
+        if owners.get(id.as_bytes()).is_some_and(|e| e.owner.is(owner)) {
+            owners.remove(id.as_bytes());
+        }
+    }
+
+    /// The owner of a Vessel whose purge has ended has nothing left to
+    /// own: its thread ends.  (A request for the Vessel after this makes a
+    /// new owner, whose opening refuses it as purged.)
+    fn end_owner(&self, id: ChronicleId) {
+        let ended = self.owners().remove(id.as_bytes());
+        if let Some(e) = ended {
+            e.owner.close();
+        }
+    }
+
+    /// At the Warden's end: every owner closes its Vessel and ends.  A run
+    /// still going is stopped first.
+    pub fn close_owners(&self) {
+        let owners = std::mem::take(&mut *self.owners());
+        for e in owners.into_values() {
+            e.owner.close();
+        }
+    }
+
+    /// The name of Vessel `id` in this Warden's log where its entry's
+    /// subject is used: the config's subject, if it has one.
+    fn subject_or_id(&self, id: ChronicleId) -> String {
+        self.config
+            .vessels
+            .iter()
+            .find(|vc| vc.id() == id)
+            .map_or_else(|| id_hex(id), |vc| vc.subject.clone())
     }
 
     fn finisher(&self) -> crate::finish::Finisher {
@@ -4632,6 +4760,7 @@ impl Node {
             // An ended purge's dataset, left by a stop before its local
             // delete (D81): deleted without opening the Vessel.
             if let Ok(Some(_)) = self.purger().ended(id) {
+                self.end_owner(id);
                 let ds = self.host().dataset_for(id);
                 match self.purger().delete_ended(&self.storage, id, &ds) {
                     Ok(true) => log(format!("purge: ended; its dataset {ds} deleted now")),
@@ -4648,23 +4777,10 @@ impl Node {
                     continue;
                 }
             }
-            // A fork of it on this node restores from its Seal's packs,
-            // and the coordinator knows nothing of forks (a fork submits
-            // no Birth): the Warden does not purge a parent while a fork
-            // of it lives here (audit 2026-11-09, finding 1.2; D&D F1).
-            let children = vessels.iter().filter(|c| **c != id).map(|&c| {
-                let lineage =
-                    crate::vessel::lineage_in(&self.host().dir_for(c)).map_err(|e| e.to_string());
-                let ended = matches!(self.purger().ended(c), Ok(Some(_)));
-                (c, lineage, ended)
-            });
-            match live_fork(id, children) {
+            match self.live_fork_of(id, &vessels) {
                 Ok(None) => {}
                 Ok(Some(child)) => {
-                    log(format!(
-                        "purge: a fork of it, {}, lives on this node; checked again at the next pass",
-                        id_hex(child)
-                    ));
+                    log(live_fork_line(child));
                     continue;
                 }
                 Err(e) => {
@@ -4672,37 +4788,75 @@ impl Node {
                     continue;
                 }
             }
-            let _slot = match self.hold_for_decider(*id.as_bytes()) {
-                Ok(s) => s,
-                Err(Some(_)) => {
-                    log("purge: it is running: checked again after its run".into());
-                    continue;
-                }
-                Err(None) => continue,
-            };
-            // The TTL pass purges this Vessel, or finishes its committed
-            // purge (§6.7): a committed purge does not refuse the open.
-            let mut vessel =
-                match self.open_and_recover(id, None, &Who::Id(&label), Opener::FinishPurge) {
-                    Ok(o) => o.vessel,
-                    Err(e) => {
-                        log(format!("purge: opening it: {e}"));
-                        continue;
-                    }
-                };
-            let packs = match self.packs(id) {
-                Ok(p) => p,
-                Err(e) => {
-                    log(format!("purge: {e}"));
-                    continue;
-                }
-            };
-            match self.purger().purge(&self.storage, &mut vessel, &packs) {
-                Ok(crate::purge::Purged::Blocked(b)) => log(format!(
-                    "purge: blocked by {b:?}; nothing recorded; checked again at the next pass"
+            // Its owner purges it, or finishes its committed purge (§6.7),
+            // and says what that did; a running one says so.
+            match self.ask(id, Job::Purge, Some(SESSION_WAIT)) {
+                Ok(()) => {}
+                Err(NotAsked::Busy) => log(format!(
+                    "purge: it has not come to it within {}s: done when it does",
+                    SESSION_WAIT.as_secs()
                 )),
-                Ok(out) => log(format!("purge: {out:?}")),
-                Err(e) => log(format!("purge: stopped: {e}")),
+                Err(NotAsked::Refused(why)) => log(format!("purge: opening it: {why}")),
+            }
+        }
+    }
+
+    /// A fork of Vessel `id` that lives on this node, among `vessels`.
+    ///
+    /// A fork of it on this node restores from its Seal's packs, and the
+    /// coordinator knows nothing of forks (a fork submits no Birth): the
+    /// Warden does not purge a parent while a fork of it lives here (audit
+    /// 2026-11-09, finding 1.2; D&D F1).
+    fn live_fork_of(
+        &self,
+        id: ChronicleId,
+        vessels: &[ChronicleId],
+    ) -> Result<Option<ChronicleId>, String> {
+        let children = vessels.iter().filter(|c| **c != id).map(|&c| {
+            let lineage =
+                crate::vessel::lineage_in(&self.host().dir_for(c)).map_err(|e| e.to_string());
+            let ended = matches!(self.purger().ended(c), Ok(Some(_)));
+            (c, lineage, ended)
+        });
+        live_fork(id, children)
+    }
+
+    /// The owner's side of the TTL pass: purge the open Vessel, or finish
+    /// its committed purge (§6.7).  Whether a fork of it lives here is
+    /// looked at again now, on the owner's thread: the pass looked before
+    /// it asked, and a fork may have been born since.
+    fn purge_open(&self, open: &mut OpenVessel) {
+        let id = open.vessel.id();
+        let label = id_hex(id);
+        let log = |m: String| eprintln!("taso-wardend[{}] {label}: {m}", self.config.warden.get());
+        match self
+            .local_vessels()
+            .and_then(|vessels| self.live_fork_of(id, &vessels))
+        {
+            Ok(None) => {}
+            Ok(Some(child)) => return log(live_fork_line(child)),
+            Err(e) => return log(format!("purge: not checked for forks: {e}")),
+        }
+        let packs = match self.packs(id) {
+            Ok(p) => p,
+            Err(e) => return log(format!("purge: {e}")),
+        };
+        match self.purger().purge(&self.storage, &mut open.vessel, &packs) {
+            Ok(crate::purge::Purged::Blocked(b)) => log(format!(
+                "purge: blocked by {b:?}; nothing recorded; checked again at the next pass"
+            )),
+            // Still live: nothing of it is gone.
+            Ok(out @ crate::purge::Purged::Refused(_)) => log(format!("purge: {out:?}")),
+            // Purged, or stopped on the way: this open Vessel is not used
+            // again (a committed purge is finished by the next pass's
+            // opening).
+            Ok(out) => {
+                open.spent = true;
+                log(format!("purge: {out:?}"))
+            }
+            Err(e) => {
+                open.spent = true;
+                log(format!("purge: stopped: {e}"))
             }
         }
     }
@@ -4767,18 +4921,14 @@ impl Node {
     /// Candidate to attempt that waits for no rerun, it is opened here as
     /// for a verdict (D74: a new epoch; open attempts closed
     /// `Interrupted`, D69), its attempts run and finished, and it is
-    /// closed again.  Everything before the open reads only its local log
-    /// and the coordinator.  The answer is when to look at it again, or
-    /// `None` if nothing is left for the list.
+    /// kept open or closed again as its owner keeps it (D115).  Everything
+    /// before that reads only its local log and the coordinator.  The
+    /// answer is when to look at it again, or `None` if nothing is left
+    /// for the list.
     fn attempt_waiting(&self, id: ChronicleId, slot: VerifierSlot) -> Option<Instant> {
         let later = || Some(Instant::now() + QUEUE_RETRY);
         // Its name in this Warden's log: the config's subject, if any.
-        let label = self
-            .config
-            .vessels
-            .iter()
-            .find(|vc| vc.id() == id)
-            .map_or_else(|| id_hex(id), |vc| vc.subject.clone());
+        let label = self.subject_or_id(id);
         let log = |m: String| eprintln!("taso-wardend[{}] {label}: {m}", self.config.warden.get());
         if !self.host().dir_for(id).exists() {
             return None;
@@ -4825,23 +4975,41 @@ impl Node {
         if let Some(t) = waits.and_then(|w| w.into_iter().min()) {
             return Some(t);
         }
-        let _hold = match self.hold_for_decider(*id.as_bytes()) {
-            Ok(s) => s,
-            Err(Some(_)) => return None, // running: its session runs it
-            Err(None) => return Some(now + QUEUE_BUSY), // the decider or a start has it
-        };
-        let mut vessel = match self.open_and_recover(id, None, &Who::Id(&label), Opener::Other) {
-            Ok(o) => o.vessel,
-            Err(e) => {
-                log(format!("verifier: opening it: {e}"));
-                return later();
+        // Its owner runs them (D115): a running Vessel's session takes
+        // them as its own; a Vessel no agent runs is opened for them if
+        // it is not open, and answers other requests between their steps.
+        let (tx, rx) = std::sync::mpsc::channel();
+        match self.ask(id, Job::Attempts(slot, tx), None) {
+            Ok(()) => rx.recv().unwrap_or_else(|_| later()),
+            Err(NotAsked::Refused(why)) => {
+                log(format!("verifier: opening it: {why}"));
+                later()
             }
-        };
-        log("opened here to run its verifier (D88, N5a)".into());
+            Err(NotAsked::Busy) => later(),
+        }
+    }
+
+    /// The owner's side of the waiting list (N5a): the open Vessel's
+    /// attempts are started and finished here, on the owner's thread, the
+    /// first with `slot`.  While they run (up to `verifier.wall_seconds`
+    /// each) the owner answers the requests that come, between their steps
+    /// (S4-b).  The answer is when to look at the Vessel again.
+    fn run_attempts(
+        &self,
+        open: &mut OpenVessel,
+        slot: VerifierSlot,
+        jobs: &Jobs<'_, WardenHold>,
+    ) -> Option<Instant> {
+        let label = self.subject_or_id(open.vessel.id());
         std::thread::scope(|scope| {
-            let mut v = Verifications::new(scope, self, label.clone()).with_slot(slot);
-            v.launch(&mut vessel);
-            v.drain(&mut vessel);
+            let mut v = Verifications::new(scope, self, label).with_slot(slot);
+            v.launch(&mut open.vessel);
+            while v.step(&mut open.vessel) {
+                jobs.answer_within(open, ATTEMPT_STEP);
+                if std::mem::take(&mut open.look_again) {
+                    v.want();
+                }
+            }
             v.left()
         })
     }
@@ -4874,9 +5042,12 @@ impl Node {
         }
     }
 
-    /// Do a decider job on `vessel` (its session's thread, with the
-    /// session's effect engine if it has one; or an open of the
-    /// decider's, with none).
+    /// Do a job on `vessel`: on its session's thread while it runs, with
+    /// the session's effect engine; or on its owner's thread while no agent
+    /// runs, with none.  The waiting list's and the TTL pass's jobs get
+    /// here only while it runs, or while its run or an attempt of its
+    /// owner's is still ending: the answer is that its session has it (on a
+    /// Vessel no agent runs its owner does them itself, [`WardenHold`]).
     fn do_job(&self, vessel: &mut Vessel<BlkLayers>, effects: Option<&mut Effects>, job: Job) {
         match job {
             Job::Decide(op, ruling, peer, tx) => {
@@ -4950,11 +5121,17 @@ impl Node {
                 );
                 let _ = tx.send(r);
             }
-            Job::Pending(tx) => {
-                let r = crate::verdict::pending(self.coord.as_ref(), vessel.id())
-                    .map_err(|e| format!("coordinator: {e}"));
-                let _ = tx.send(r);
+            // Its session starts what can start (the caller has it look);
+            // the slot goes back to the node.
+            Job::Attempts(slot, tx) => {
+                drop(slot);
+                let _ = tx.send(None);
             }
+            Job::Purge => eprintln!(
+                "taso-wardend[{}] {}: purge: it is running: checked again after its run",
+                self.config.warden.get(),
+                id_hex(vessel.id())
+            ),
             Job::Proposals(tx) => {
                 let _ = tx.send(vessel.held_proposals().map_err(|e| e.to_string()));
             }
@@ -5016,36 +5193,6 @@ impl Node {
             )),
             Err(e) => Err(format!("Vessel {}: coordinator: {e}", id_hex(id))),
         }
-    }
-
-    /// Open `id` here for the decider (D74), close attempts left open (D69)
-    /// and do `job`: `Err` is the `NotHere` reason.
-    fn open_for(&self, id: ChronicleId, job: Job) -> Result<(), (String, Job)> {
-        if let Err(why) = self.mine_here(id) {
-            return Err((why, job));
-        }
-        let label = id_hex(id);
-        let mut opened = match self.open_and_recover(id, None, &Who::Id(&label), Opener::Other) {
-            Ok(o) => o,
-            Err(e) => return Err((format!("opening Vessel {label}: {e}"), job)),
-        };
-        self.say(&Who::Id(&label), "opened here for the decider (D74)");
-        self.do_job(&mut opened.vessel, None, job);
-        Ok(())
-    }
-
-    /// Send `job` to a running session and wait for its answer.
-    fn ask_session<T>(
-        tx: &std::sync::mpsc::Sender<Job>,
-        job: impl FnOnce(std::sync::mpsc::Sender<T>) -> Job,
-    ) -> Result<T, String> {
-        let (rtx, rrx) = std::sync::mpsc::channel();
-        tx.send(job(rtx))
-            .map_err(|_| "the Vessel's run ended".to_string())?;
-        rrx.recv_timeout(SESSION_WAIT).map_err(|e| match e {
-            std::sync::mpsc::RecvTimeoutError::Timeout => "timeout".to_string(),
-            std::sync::mpsc::RecvTimeoutError::Disconnected => "the Vessel's run ended".to_string(),
-        })
     }
 
     /// The Vessels whose local logs are on this node.  A state directory
@@ -5655,11 +5802,45 @@ impl Node {
             None => self.open_by_id(id, who, opener)?,
         };
         self.say(who, format_args!("dataset {}", vessel.dataset()));
+        let Recovered {
+            effects,
+            publisher,
+            unpublished,
+            settled,
+        } = self.recover(id, &mut vessel, vc, who, rebuilt_here)?;
+        Ok(Opened {
+            vessel,
+            effects,
+            publisher,
+            unpublished,
+            start,
+            verdict,
+            settled,
+        })
+    }
+
+    /// The recovery of an open Vessel: D115 step 5 from "take the birth
+    /// Seal and reset to the last Seal" on.  Done at its opening, and again
+    /// on the same opening before each later start of its agent (S4-c (a),
+    /// 2026-11-30): the Vessel stays open under its one epoch (A-4 (a)),
+    /// and what a new opening used to do for a restarted agent is done
+    /// here: its files put back at the last Seal, the held actions of the
+    /// turn that was lost withdrawn (the ledger's opening), a recorded
+    /// promotion finished and the child's files adopted.  Nothing of it
+    /// needs a new opening.
+    fn recover(
+        &self,
+        id: ChronicleId,
+        vessel: &mut Vessel<BlkLayers>,
+        vc: Option<&VesselConf>,
+        who: &Who<'_>,
+        rebuilt_here: bool,
+    ) -> Result<Recovered, DaemonError> {
         let birth_turn = match vessel.last_seal() {
-            None => self.host().birth_turn(&vessel)?,
+            None => self.host().birth_turn(&*vessel)?,
             Some(_) => BIRTH_TURN,
         };
-        let settled = settle_at(&mut vessel, birth_turn)?;
+        let settled = settle_at(&mut *vessel, birth_turn)?;
         if let Some(vc) = vc {
             self.reopen_waiting_forks(vc);
         }
@@ -5709,7 +5890,7 @@ impl Node {
         let mut publisher = SealPublisher {
             storage: Clone::clone(&self.storage),
             packs: self.packs(id)?,
-            origin: self.origin(&vessel)?,
+            origin: self.origin(&*vessel)?,
             published: 0,
             pruned: 0,
             prune_failures: 0,
@@ -5725,7 +5906,7 @@ impl Node {
         // counted, as a turn's (round 2, R2-05).
         let mut unpublished: Option<(Position, String)> = None;
         if let Some(seal) = vessel.last_seal() {
-            match publisher.publish(&mut vessel, seal) {
+            match publisher.publish(&mut *vessel, seal) {
                 Ok(true) => publisher.published += 1,
                 Ok(false) => {}
                 Err(e) => {
@@ -5765,9 +5946,9 @@ impl Node {
             Err(e) => self.say(who, format_args!("folding old Seal layers failed: {e}")),
         }
         // Open attempts closed, leftovers destroyed (D69, D66).
-        self.settle_attempts_with(&mut vessel, &|m| self.say(who, m))?;
+        self.settle_attempts_with(&mut *vessel, &|m| self.say(who, m))?;
         // Sanctions committed and not completed are finished (§5.3 step 6).
-        self.finish_sanctions(&mut vessel, &|m| self.say(who, m));
+        self.finish_sanctions(&mut *vessel, &|m| self.say(who, m));
         // The entry's Candidate (§3.1), nominated at each start; the same
         // request answers from the log (D61).
         if let Some((vc, c)) = vc.and_then(|vc| vc.candidate.as_deref().map(|c| (vc, c))) {
@@ -5777,7 +5958,7 @@ impl Node {
             };
             self.nominate(
                 vc,
-                &mut vessel,
+                &mut *vessel,
                 seal,
                 c.exclude.clone(),
                 NominatedBy::Config,
@@ -5794,7 +5975,7 @@ impl Node {
             &vessel.lineage().origin,
         );
         let (mut effects, reconciled) =
-            Effects::open(mode, Box::new(effects_publisher), &mut vessel)?;
+            Effects::open(mode, Box::new(effects_publisher), &mut *vessel)?;
         self.say(
             who,
             format_args!("effects ({mode:?}) reconciled: {reconciled:?}"),
@@ -5811,7 +5992,7 @@ impl Node {
                     p.seal.get()
                 ))
             })?;
-            let adopted = match effects.finish_promotion(&mut vessel, &child) {
+            let adopted = match effects.finish_promotion(&mut *vessel, &child) {
                 Ok(a) => a,
                 // Done; listed once a ship succeeds.
                 Err(crate::effects::PromoteError::AdoptionNotShipped {
@@ -5884,7 +6065,7 @@ impl Node {
                         id_hex(child_id)
                     ))
                 })?;
-                let (record, adopted) = match effects.promote(&mut vessel, &child, pc.seal) {
+                let (record, adopted) = match effects.promote(&mut *vessel, &child, pc.seal) {
                     Ok(r) => r,
                     // Done; listed once a ship succeeds.
                     Err(crate::effects::PromoteError::AdoptionNotShipped {
@@ -5930,7 +6111,7 @@ impl Node {
             let child = self.host().read_log_of(p.child).map_err(refused)?;
             let seal = self
                 .host()
-                .adopt_files(&mut vessel, &p, &child, &self.storage.sender())
+                .adopt_files(&mut *vessel, &p, &child, &self.storage.sender())
                 .map_err(refused)?;
             self.say(
                 who,
@@ -5941,7 +6122,7 @@ impl Node {
                     seal.lsn.get()
                 ),
             );
-            match publisher.publish(&mut vessel, seal) {
+            match publisher.publish(&mut *vessel, seal) {
                 // It covers the start's Seal: the log ships through both.
                 Ok(true) => {
                     publisher.published += 1;
@@ -5961,13 +6142,10 @@ impl Node {
             }
         }
 
-        Ok(Opened {
-            vessel,
+        Ok(Recovered {
             effects,
             publisher,
             unpublished,
-            start,
-            verdict,
             settled,
         })
     }
@@ -6030,55 +6208,97 @@ impl Node {
     /// files are adopted before it runs again, C7 Q1): the Vessel is started
     /// again at once, within this run and whatever its restart policy, and
     /// the agent comes back on the child's files.
+    ///
+    /// The run is its owner's (D115): the Vessel is opened for it if it is
+    /// not open, and stays open after it.
     pub fn run_vessel_until(&self, vc: &VesselConf, stop: &Stop) -> Result<Report, DaemonError> {
-        loop {
-            let promoted = Stop::new();
-            let report = self.run_once(vc, stop, &promoted);
-            if vc.fork.is_some() {
-                self.log(vc, fork_ended(vc, &self.config.runtime, &report));
-            }
-            let report = report?;
-            if promoted.requested() && !stop.requested() {
-                self.log(
-                    vc,
-                    "promoted on its agent's request: starting it again to adopt the child's files",
-                );
-                continue;
-            }
-            return Ok(report);
+        let id = vc.id();
+        // At most twice.  A Vessel that was open here and is found held
+        // elsewhere when its run is asked for is closed by its owner
+        // (fenced, S4-a); a new owner then starts it as any start does:
+        // refused naming its holder, or taken over as its entry says.
+        for again in [true, false] {
+            let owner = self.owner_of(id, Some(vc)).map_err(DaemonError::Io)?;
+            return match owner.run(stop.clone()) {
+                Ok(out) => out,
+                Err(NotRun::OpenFailed(e) | NotRun::HoldingUnknown(e)) => Err(e),
+                Err(NotRun::Fenced) if again => continue,
+                Err(NotRun::Fenced) => {
+                    Err(DaemonError::Refused("another Warden holds it now".into()))
+                }
+                Err(NotRun::Running) => Err(DaemonError::Refused(
+                    "its agent runs already on this node".into(),
+                )),
+                Err(NotRun::Closed) => {
+                    self.forget_owner(id, &owner);
+                    Err(DaemonError::Io(
+                        "its owner on this node ended under its run (a panic, or this Warden is stopping)"
+                            .into(),
+                    ))
+                }
+            };
         }
+        unreachable!("the second pass returns")
     }
 
-    fn run_once(
+    /// The owner's side of a run ([`WardenHold`]): the Vessel's agent run
+    /// once on the open Vessel, until it exits or `stop` is requested.
+    /// What the opening's recovery left is used if this run caused the
+    /// opening; else the recovery is done again first ([`Node::recover`],
+    /// S4-c).  The requests its owner is asked meanwhile are in `jobs`:
+    /// the session does them between two of its agent's requests.
+    fn run_open(
         &self,
         vc: &VesselConf,
+        open: &mut OpenVessel,
         stop: &Stop,
         promoted: &Stop,
+        jobs: &Jobs<'_, WardenHold>,
     ) -> Result<Report, DaemonError> {
-        // Before anything touches the coordinator or the dataset.
+        // Before anything touches the coordinator or the dataset (at an
+        // opening for this run, [`WardenHold`] has checked it before).
         let rt = vc
             .effective(&self.config.runtime, &self.config.quiescence)
             .map_err(DaemonError::Runtime)?;
-        // The decider waits for this run, and this run for an open of the
-        // decider's (D74).
-        let _slot = self.hold_for_run(*vc.id().as_bytes());
         // What a start costs, for the bench's table: `start.total` from
-        // here, with the Vessel's slot taken, to the agent's thread being
-        // started (runc's own start is not in it); `start.open` is step 1
-        // alone (found, opened, born or reborn; in `open_and_recover`).  A
-        // start that ends before its agent (refused, stopped) is recorded
-        // up to where it ended.
-        let start_total = crate::timing::span("start.total");
+        // the owner taking the run to the agent's thread being started
+        // (runc's own start is not in it); `start.open` is step 1 alone
+        // (found, opened, born or reborn; in `open_and_recover`).  A start
+        // that ends before its agent (refused, stopped) is recorded up to
+        // where it ended.
+        let start_total = open
+            .start_total
+            .take()
+            .unwrap_or_else(|| crate::timing::span("start.total"));
         let id = vc.id();
-        let Opened {
-            mut vessel,
+        let Ready {
             mut effects,
             mut publisher,
             mut unpublished,
             start,
-            verdict,
             settled,
-        } = self.open_and_recover(id, Some(vc), &Who::Entry(vc), Opener::Other)?;
+        } = match open.ready.take() {
+            Some(r) => r,
+            None => {
+                self.log(
+                    vc,
+                    "open here already: recovered again for its agent's start, on the same epoch",
+                );
+                let r = self.recover(id, &mut open.vessel, Some(vc), &Who::Entry(vc), false)?;
+                Ready {
+                    effects: r.effects,
+                    publisher: r.publisher,
+                    unpublished: r.unpublished,
+                    start: Start::Open,
+                    settled: r.settled,
+                }
+            }
+        };
+        // The first Seal after an opening says what that opening's
+        // recovery lost; a later start of the agent on the same opening
+        // lost its reset only, which the Warden's log names (D93).
+        let verdict = open.verdict.take().unwrap_or(Verdict::Clean);
+        let vessel = &mut open.vessel;
         // The holding this run is: another one at the coordinator is a
         // fence (finding 6).
         let held_at = vessel.chronicle().epoch();
@@ -6402,14 +6622,12 @@ impl Node {
                     vc,
                     verif: &verif,
                 };
-                let (jobs_tx, jobs) = std::sync::mpsc::channel();
                 let mut ticker = NodeTick {
                     node: self,
                     verif: &verif,
                     jobs,
                 };
-                self.slots().insert(*id.as_bytes(), DSlot::Running(jobs_tx));
-                let mut session = Session::new(&mut vessel, verdict)?
+                let mut session = Session::new(&mut *vessel, verdict)?
                     .with_effects(&mut effects)
                     .with_after_seal(&mut publisher)
                     .with_branches(&mut branches)
@@ -6474,16 +6692,25 @@ impl Node {
                 let (failures, last) = session.after_seal_failures();
                 let last = last.map(str::to_string);
                 drop(session);
-                // No more jobs: a request waiting for one is answered
-                // `NotHere` (its sender is gone with the ticker).
-                self.slots().insert(*id.as_bytes(), DSlot::Busy);
-                drop(ticker);
                 // The agent is done (or serving failed): the attempts still
                 // running finish before the run returns, so none is left
                 // open by an error here (B1).  What could not start goes
-                // on the node's waiting list (N5a).
+                // on the node's waiting list (N5a).  While they end (up to
+                // `verifier.wall_seconds` each) the requests its owner is
+                // asked are done here, as on a Vessel no agent runs: the
+                // session and its sender's socket are gone (S4-b; before
+                // rev. 42 such a request was told to ask again).
                 let mut verif = verif.borrow_mut();
-                verif.drain(&mut vessel);
+                while verif.step(&mut *vessel) {
+                    if let Some((job, done)) = jobs.next_within(ATTEMPT_STEP) {
+                        let look = job.may_leave_attempts();
+                        self.do_job(&mut *vessel, None, job);
+                        done.send(Ok(()));
+                        if look {
+                            verif.want();
+                        }
+                    }
+                }
                 if let Some(t) = verif.left() {
                     self.verifiers.add(*id.as_bytes(), t);
                 }
@@ -6572,6 +6799,285 @@ impl Node {
             settled,
             stopped,
             fenced: was_fenced,
+        })
+    }
+}
+
+// ── A Vessel's owner in the Warden (D115) ───────────────────────────
+
+/// A Vessel its owner holds open: opened and recovered once, under one
+/// epoch, until it is closed.
+pub(crate) struct OpenVessel {
+    vessel: Vessel<BlkLayers>,
+    /// What the opening's recovery left for the run that caused the
+    /// opening.  Any other run does the recovery again first
+    /// ([`Node::recover`], S4-c).
+    ready: Option<Ready>,
+    /// What the opening's recovery lost, for the first Seal after it.
+    verdict: Option<Verdict>,
+    /// The start's timing span of the run that caused the opening.
+    start_total: Option<crate::timing::Span>,
+    /// The request being done caused the opening: said in the log.
+    opened_now: bool,
+    /// The waiting list's attempts run now ([`Node::run_attempts`]).
+    attempting: bool,
+    /// A verdict was taken while they ran: look at the Candidates again.
+    look_again: bool,
+    /// Not to be used again: purged, or a run failed on it.
+    spent: bool,
+}
+
+/// What a run needs of an open Vessel's recovery.
+struct Ready {
+    effects: Effects,
+    publisher: SealPublisher,
+    unpublished: Option<(Position, String)>,
+    start: Start,
+    settled: Settled,
+}
+
+/// What a Vessel's owner does to it on this node ([`crate::owner`]).
+pub(crate) struct WardenHold {
+    node: std::sync::Weak<Node>,
+    id: ChronicleId,
+    listed: Listed,
+}
+
+impl WardenHold {
+    fn node(&self) -> Result<Arc<Node>, DaemonError> {
+        self.node.upgrade().ok_or_else(|| {
+            DaemonError::Io("this Warden is stopping, or its node is not shared".into())
+        })
+    }
+
+    fn entry(&self) -> Option<VesselConf> {
+        self.listed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Whether a source's entry lists the Vessel.
+    fn is_listed(&self) -> bool {
+        self.listed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+}
+
+impl Hold for WardenHold {
+    type Vessel = OpenVessel;
+    type Req = Job;
+    /// Done (what the job found is in the sender it carries), or why the
+    /// job was not handed to the Vessel.
+    type Reply = Result<(), String>;
+    type RunOut = Result<Report, DaemonError>;
+    type Error = DaemonError;
+
+    /// The one opening and recovery step (D115 step 5).  For a run: as a
+    /// start finds the Vessel (born, rebuilt, taken over as its entry
+    /// says).  For a request: by id, only a Vessel this Warden holds with
+    /// its state here; and only the TTL pass's purge opens one whose purge
+    /// is committed (§6.7).
+    fn open(&self, by: Opening<'_, Job>) -> Result<OpenVessel, DaemonError> {
+        let node = self.node()?;
+        let (start_total, opened) = match by {
+            Opening::Run => {
+                let vc = self.entry().ok_or_else(|| {
+                    DaemonError::Refused("a run of a Vessel no entry lists".into())
+                })?;
+                // Before anything touches the coordinator or the dataset.
+                vc.effective(&node.config.runtime, &node.config.quiescence)
+                    .map_err(DaemonError::Runtime)?;
+                let span = crate::timing::span("start.total");
+                let o =
+                    node.open_and_recover(self.id, Some(&vc), &Who::Entry(&vc), Opener::Other)?;
+                (Some(span), o)
+            }
+            Opening::Ask(job) => {
+                // The waiting list names a Vessel as its run does.
+                let (label, opener) = match job {
+                    Job::Attempts(..) => (node.subject_or_id(self.id), Opener::Other),
+                    Job::Purge => (id_hex(self.id), Opener::FinishPurge),
+                    _ => (id_hex(self.id), Opener::Other),
+                };
+                let o = node.open_and_recover(self.id, None, &Who::Id(&label), opener)?;
+                (None, o)
+            }
+        };
+        let for_run = start_total.is_some();
+        Ok(OpenVessel {
+            vessel: opened.vessel,
+            ready: for_run.then_some(Ready {
+                effects: opened.effects,
+                publisher: opened.publisher,
+                unpublished: opened.unpublished,
+                start: opened.start,
+                settled: opened.settled,
+            }),
+            verdict: Some(opened.verdict),
+            start_total,
+            opened_now: !for_run,
+            attempting: false,
+            look_again: false,
+            spent: false,
+        })
+    }
+
+    /// S4-a: the coordinator's holding against the epoch this Vessel was
+    /// opened at, as a run's watch asks it ([`moved_from`]).
+    fn holding(&self, open: &OpenVessel) -> Holding<DaemonError> {
+        let node = match self.node() {
+            Ok(n) => n,
+            Err(e) => return Holding::Unknown(e),
+        };
+        let epoch = open.vessel.chronicle().epoch();
+        match node.coord.ownership(self.id) {
+            Ok(o) if (o.holder, o.epoch) == (node.config.warden, epoch) => Holding::Current,
+            Ok(o) => {
+                eprintln!(
+                    "taso-wardend[{}] {}: fenced: Warden {} holds this Vessel now, at epoch {} (it is open here at epoch {}): closed here, and not opened again while it is listed",
+                    node.config.warden.get(),
+                    id_hex(self.id),
+                    o.holder.get(),
+                    o.epoch.get(),
+                    epoch.get()
+                );
+                Holding::Lost
+            }
+            Err(e) => Holding::Unknown(DaemonError::Coord(e)),
+        }
+    }
+
+    fn serve(&self, open: &mut OpenVessel, job: Job, jobs: &Jobs<'_, Self>) -> Result<(), String> {
+        let node = self.node().map_err(|e| e.to_string())?;
+        let say = |label: String, m: &str| {
+            eprintln!("taso-wardend[{}] {label}: {m}", node.config.warden.get())
+        };
+        // What a run's recovery left is not what the Vessel is after a
+        // request.
+        open.ready = None;
+        let opened_now = std::mem::take(&mut open.opened_now);
+        match job {
+            // A second look while its attempts run: they are being run.
+            Job::Attempts(slot, tx) if open.attempting => {
+                drop(slot);
+                let _ = tx.send(Some(Instant::now() + QUEUE_BUSY));
+            }
+            Job::Attempts(slot, tx) => {
+                say(
+                    node.subject_or_id(self.id),
+                    if opened_now {
+                        "opened here to run its verifier (D88, N5a)"
+                    } else {
+                        "its verifier is run here by the waiting list (D88, N5a)"
+                    },
+                );
+                open.attempting = true;
+                let left = node.run_attempts(open, slot, jobs);
+                open.attempting = false;
+                let _ = tx.send(left);
+            }
+            Job::Purge if open.attempting => say(
+                id_hex(self.id),
+                "purge: its verifier runs: checked again at the next pass",
+            ),
+            Job::Purge => node.purge_open(open),
+            job => {
+                if opened_now {
+                    say(
+                        id_hex(self.id),
+                        match job {
+                            Job::Proposals(_) => "opened here for a reviewer's list (4a)",
+                            _ => "opened here for the decider (D74)",
+                        },
+                    );
+                }
+                let look = job.may_leave_attempts();
+                node.do_job(&mut open.vessel, None, job);
+                open.look_again |= look && open.attempting;
+            }
+        }
+        Ok(())
+    }
+
+    /// The Vessel's agent, run until it exits or `stop` is requested
+    /// ([`Node::run_open`]).  A promotion the agent asks for over the
+    /// Field ends that run of it (its files are adopted before it runs
+    /// again, C7 Q1): the agent is started again at once, on the same
+    /// opening and whatever its restart policy, and comes back on the
+    /// child's files.
+    fn run(
+        &self,
+        open: &mut OpenVessel,
+        stop: &Stop,
+        jobs: &Jobs<'_, Self>,
+    ) -> Result<Report, DaemonError> {
+        let node = self.node()?;
+        let vc = self
+            .entry()
+            .ok_or_else(|| DaemonError::Refused("a run of a Vessel no entry lists".into()))?;
+        loop {
+            let promoted = Stop::new();
+            let report = node.run_open(&vc, open, stop, &promoted, jobs);
+            if vc.fork.is_some() {
+                node.log(&vc, fork_ended(&vc, &node.config.runtime, &report));
+            }
+            let report = match report {
+                Ok(r) => r,
+                // What a failed run left of the open Vessel is not built
+                // on: it is closed, and opened anew by what needs it next,
+                // as every start opened it before rev. 42.
+                Err(e) => {
+                    open.spent = true;
+                    return Err(e);
+                }
+            };
+            if promoted.requested() && !stop.requested() {
+                node.log(
+                    &vc,
+                    "promoted on its agent's request: starting it again to adopt the child's files",
+                );
+                continue;
+            }
+            return Ok(report);
+        }
+    }
+
+    fn fenced(out: &Result<Report, DaemonError>) -> bool {
+        matches!(out, Ok(r) if r.fenced)
+    }
+
+    /// Kept open: a Vessel a source lists (A-4 (a)), unless it is spent or
+    /// its log has failed or been fenced under a request (D96): then it is
+    /// closed, and what needs it next opens it anew.  A Vessel no source
+    /// lists is opened for each request and closed after it, as before
+    /// rev. 42.
+    fn keep(&self, open: &OpenVessel) -> bool {
+        let log = open.vessel.chronicle();
+        !open.spent && !log.is_fenced() && !log.is_poisoned() && self.is_listed()
+    }
+
+    /// Nothing is flushed at a close: every record was durable when it was
+    /// acknowledged, and a close is as a stop (D92).
+    fn close(&self, open: OpenVessel) {
+        drop(open);
+    }
+
+    fn refused(&self, why: Refusal<'_, DaemonError>) -> Result<(), String> {
+        let id = id_hex(self.id);
+        Err(match why {
+            // By name, as the Warden's own check says it: no log here,
+            // another Warden's, purged.
+            Refusal::OpenFailed(DaemonError::Refused(why)) => why.clone(),
+            Refusal::OpenFailed(e) => format!("opening Vessel {id}: {e}"),
+            Refusal::Fenced => format!(
+                "Vessel {id} was open on this node and another Warden holds it now (fenced, D113)"
+            ),
+            Refusal::HoldingUnknown(e) => format!(
+                "Vessel {id}: whether this Warden still holds it could not be asked ({e}): ask again"
+            ),
         })
     }
 }
@@ -9492,20 +9998,22 @@ mod tests {
             reruns: Reruns::default(),
             verifier_limits: crate::verify::VerifierLimits::default(),
             attempt_failpoint: crate::attempt::no_failpoints(),
-            decide_slots: Default::default(),
+            owners: Default::default(),
+            this: std::sync::Weak::new(),
+            sessions: Default::default(),
         }
     }
 
     /// 4a: whatever keeps the Warden from listing a Vessel's held
     /// proposals is an error that says so, never an empty list (rule R):
-    /// a Vessel with no log here, another Warden's, one whose log cannot
-    /// be read, and one being opened or closed; and the slot taken for a
-    /// read is given back.
+    /// a Vessel with no log here, one the coordinator does not know,
+    /// another Warden's, and one that cannot be opened.  Each is its
+    /// owner's refusal (D115), and its owner holds nothing open after it.
     #[test]
-    fn proposals_of_a_vessel_the_warden_cannot_read_are_an_error() {
+    fn proposals_of_a_vessel_the_warden_cannot_open_are_an_error() {
         use crate::decidesrv::Decide;
         let tmp = tempfile::tempdir().unwrap();
-        let d = NodeDecider(Arc::new(bare_node(tmp.path())));
+        let d = NodeDecider(bare_node(tmp.path()).into_shared());
         let node = &*d.0;
         let id = vessel_id(ns(1), b"u");
         let e = d.proposals(id).unwrap_err();
@@ -9524,26 +10032,71 @@ mod tests {
         std::fs::create_dir_all(node.host().dir_for(mine)).unwrap();
         node.coord.register(mine, node.config.warden).unwrap();
         let e = d.proposals(mine).unwrap_err();
-        assert!(e.contains("its log cannot be read"), "{e}");
-        assert!(node.slots().is_empty(), "each read gave its slot back");
-        // Being opened or closed.
-        node.slots().insert(*mine.as_bytes(), DSlot::Busy);
-        let e = d.proposals(mine).unwrap_err();
         assert!(
-            e.contains("being opened or closed") && e.contains("ask again"),
+            e.contains(&format!("opening Vessel {}", id_hex(mine))),
             "{e}"
         );
+        // Each has an owner now, and none holds anything open.
+        let owners = node.owners();
+        assert_eq!(owners.len(), 2);
+        for e in owners.values() {
+            assert_eq!(e.owner.state(), owner::State::Closed);
+        }
+    }
+
+    /// A node that is not shared has no owners: a request is refused,
+    /// saying so, and nothing is opened.
+    #[test]
+    fn a_node_that_is_not_shared_opens_no_vessel() {
+        use crate::decidesrv::Decide;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = NodeDecider(Arc::new(bare_node(tmp.path())));
+        let id = vessel_id(ns(1), b"u");
+        std::fs::create_dir_all(d.0.host().dir_for(id)).unwrap();
+        let e = d.proposals(id).unwrap_err();
+        assert!(e.contains("its node is not shared"), "{e}");
+    }
+
+    /// A Vessel of the node's own config is listed from the start, one
+    /// that is not becomes listed by its run's entry; and a run of a
+    /// Vessel whose owner is fenced gets a new owner.
+    #[test]
+    fn an_owner_is_made_once_and_knows_whether_its_vessel_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let node = bare_node(tmp.path()).into_shared();
+        let vc = node.config.vessels[0].clone();
+        let listed = |id: ChronicleId| {
+            node.owners()[id.as_bytes()]
+                .listed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|vc| vc.subject.clone())
+        };
+        node.owner_of(vc.id(), None).unwrap();
+        assert_eq!(listed(vc.id()), Some(vc.subject.clone()));
+        let other = vessel_id(ns(9), b"elsewhere");
+        node.owner_of(other, None).unwrap();
+        assert_eq!(listed(other), None, "no entry lists it");
+        let mut entry = vc.clone();
+        entry.namespace = ns(9);
+        entry.subject = "elsewhere".into();
+        assert_eq!(entry.id(), other);
+        node.owner_of(other, Some(&entry)).unwrap();
+        assert_eq!(listed(other), Some("elsewhere".into()), "its run lists it");
+        assert_eq!(node.owners().len(), 2, "the same two owners");
+        node.close_owners();
+        assert!(node.owners().is_empty());
     }
 
     /// Approve, Deny: a running Vessel's session takes the decision and
-    /// its answer is passed on; a Vessel the Warden cannot reach now is an
-    /// error to ask again with, never a refusal; and a Vessel with no log
-    /// here is an error by name.
+    /// its answer is passed on; a Vessel with no log here is an error by
+    /// name, never a refusal of the action.
     #[test]
     fn a_decision_is_the_running_sessions_and_an_unreachable_vessel_is_an_error() {
         use crate::decidesrv::{Decide, Ruled, Ruling};
         let tmp = tempfile::tempdir().unwrap();
-        let d = NodeDecider(Arc::new(bare_node(tmp.path())));
+        let d = NodeDecider(bare_node(tmp.path()).into_shared());
         let id = vessel_id(ns(1), b"u");
         let peer = Peer { uid: 0, pid: 7 };
         let deny = Ruling::Deny("no".into());
@@ -9552,16 +10105,9 @@ mod tests {
             let e = d.decide(id, 1, r, peer).unwrap_err();
             assert!(e.contains("has no local log on this node"), "{e}");
         }
-        assert!(d.0.slots().is_empty(), "the slot was given back");
-        d.0.slots().insert(*id.as_bytes(), DSlot::Busy);
-        let e = d.decide(id, 1, &Ruling::Approve, peer).unwrap_err();
-        assert!(
-            e.contains("being opened or closed") && e.contains("ask again"),
-            "{e}"
-        );
 
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        d.0.slots().insert(*id.as_bytes(), DSlot::Running(tx));
+        d.0.sessions.lock().unwrap().insert(*id.as_bytes(), tx);
         let want = deny.clone();
         let session = std::thread::spawn(move || {
             for (op, ruling, answer) in [
@@ -9594,10 +10140,7 @@ mod tests {
         assert!(e.contains("a torn record"), "{e}");
         session.join().unwrap();
         let e = d.decide(id, 4, &Ruling::Approve, peer).unwrap_err();
-        assert!(
-            e.contains("the Vessel's run ended") && e.contains("ask again"),
-            "{e}"
-        );
+        assert!(e.contains("the Vessel's run ended"), "{e}");
     }
 
     /// 4a: a running Vessel's session answers, and its answer is passed
@@ -9632,7 +10175,7 @@ mod tests {
             Err("its log: a torn record".into()),
         ];
         let (tx, rx) = std::sync::mpsc::channel::<Job>();
-        d.0.slots().insert(*id.as_bytes(), DSlot::Running(tx));
+        d.0.sessions.lock().unwrap().insert(*id.as_bytes(), tx);
         // The session's thread: one answer per job, then its run ends.
         let session = std::thread::spawn(move || {
             for a in answers {
@@ -9648,10 +10191,7 @@ mod tests {
         assert!(e.contains("a torn record"), "{e}");
         session.join().unwrap();
         let e = d.proposals(id).unwrap_err();
-        assert!(
-            e.contains("the Vessel's run ended") && e.contains("ask again"),
-            "{e}"
-        );
+        assert!(e.contains("the Vessel's run ended"), "{e}");
     }
 
     /// Audit 2026-11-09, an interrupted fork used up its uid slot: the
