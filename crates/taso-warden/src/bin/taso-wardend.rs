@@ -205,7 +205,8 @@ fn main() -> ExitCode {
         .map_err(|e| e.to_string())
         .and_then(|n| n.with_failpoint(failpoint.as_deref()))
     {
-        Ok(n) => Arc::new(n),
+        // Shared: its Vessels' owners reach it (D115).
+        Ok(n) => n.into_shared(),
         Err(e) => {
             eprintln!("taso-wardend: starting: {e}");
             return ExitCode::FAILURE;
@@ -330,6 +331,8 @@ fn main() -> ExitCode {
         ttl_stop.store(true, std::sync::atomic::Ordering::SeqCst);
         let _ = t.join();
     }
+    // Every Vessel still open here is closed by its owner (D115).
+    node.close_owners();
 
     if timing {
         let spans = taso_warden::timing::take();
