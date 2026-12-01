@@ -103,10 +103,11 @@ impl Drop for Unmount {
     }
 }
 
-/// A node from its config, on the block log the config names.
-fn node_of(config: Config, coord: Arc<dyn Coord>) -> Node {
+/// A node from its config, on the block log the config names; shared, so
+/// its Vessels' owners reach it (spec D115).
+fn node_of(config: Config, coord: Arc<dyn Coord>) -> Arc<Node> {
     let pool = config.storage.open();
-    Node::new(config, coord, pool).unwrap()
+    Node::new(config, coord, pool).unwrap().into_shared()
 }
 
 /// Where `dataset` is mounted on `node` (mounted now if it is not).
@@ -401,13 +402,13 @@ fn supervisor_stops_relists_and_restarts_on_a_real_node() {
         "--rows",
         "1",
     ];
-    let node = Arc::new(node_of(
+    let node = node_of(
         // Its own Vessel (and so its own runc container id and cgroup):
         // the tests of this file may run in parallel, and one container
         // id in two of them is refused by runc ("cgroup is not empty").
         config_with(tmp.path(), &base, "a", 1, None, "sim-2", &sim),
         coord,
-    ));
+    );
     let vessel = node.config.vessels[0].clone();
     let with = |restart: Restart| VesselConf {
         fork: None,
@@ -638,7 +639,7 @@ fn forks_asked_for_over_the_field_hold_and_one_is_promoted() {
     let node = |sim: &[&str]| {
         let mut c = config_with(tmp.path(), &base, "a", 1, None, "sim-3", sim);
         c.vessels[0].forks = Some(Box::new(ForksConf { slots: vec![4, 5] }));
-        Arc::new(node_of(c, coord.clone()))
+        node_of(c, coord.clone())
     };
     let (c4, c5) = ("sim-3-fork-4", "sim-3-fork-5");
 
@@ -735,6 +736,9 @@ fn forks_asked_for_over_the_field_hold_and_one_is_promoted() {
                 );
             }
         }
+        // This Warden's life ends: its owners close the Vessels they keep
+        // open (D115), before the next life opens them.
+        n.close_owners();
     }
 
     // 2. The parent again: promote fork-4, then fork-5.
@@ -835,7 +839,7 @@ fn a_parent_is_reborn_before_its_fork_and_a_fork_alone_is_refused() {
             }
         }
         c.vessels = list;
-        Arc::new(node_of(c, coord.clone()))
+        node_of(c, coord.clone())
     };
     let run_all = |n: &Arc<Node>| {
         let mut source = StaticSource::new(n.config.vessels.clone());
