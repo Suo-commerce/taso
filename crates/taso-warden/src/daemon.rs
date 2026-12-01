@@ -6284,6 +6284,8 @@ impl Node {
                     vc,
                     "open here already: recovered again for its agent's start, on the same epoch",
                 );
+                // Said at each start of the agent, as at an opening.
+                self.log(vc, format_args!("dataset {}", open.vessel.dataset()));
                 let r = self.recover(id, &mut open.vessel, Some(vc), &Who::Entry(vc), false)?;
                 Ready {
                     effects: r.effects,
