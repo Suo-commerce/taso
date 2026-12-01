@@ -32,6 +32,12 @@
 #      slots busy, s3 nominates and its agent      waiting list in the same
 #      exits, a slot comes free                    Warden life (no restart),
 #                                                  while the keeper still runs
+#  12  a reviewer asks for a Vessel's held        answered while the attempt
+#      actions while the waiting list's attempt    runs (spec D115, S4-b)
+#      on it runs
+#  13  node 2 takes over a Vessel that is open     the request refused as
+#      and idle on node 1; a reviewer asks node 1  fenced; said once in node
+#      about it                                    1's log (spec D115, S4-a)
 #
 # Touches, and nothing else:
 #   /var/lib/taso-p4v/<mode>                 (removed at start, kept after)
@@ -59,6 +65,7 @@ NS=7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
 
 COORD_PID=
 BLKD_PID=
+BG_WARDEN=             # a Warden a case runs in the background (case 13)
 PASS=0
 FAIL=0
 
@@ -89,6 +96,9 @@ PY
 cleanup() {
     local rc=$?
     set +e
+    if [[ -n "$BG_WARDEN" ]] && kill -0 "$BG_WARDEN" 2>/dev/null; then
+        kill -KILL "$BG_WARDEN"; wait "$BG_WARDEN" 2>/dev/null
+    fi
     for n in 1 2; do
         if [[ -d "$W/run$n/runc" ]]; then
             for c in $(runc --root "$W/run$n/runc" list -q 2>/dev/null); do
@@ -133,7 +143,7 @@ say "building"
 cargo build -q --release -p taso-warden -p taso-sim -p taso-landlock --bins --features taso-warden/test-hooks
 cargo build -q --release -p taso-blk
 BIN=$PWD/target/release
-for b in taso-wardend taso-genesis taso-coordd taso-logcheck taso-sim taso-landlock; do
+for b in taso-wardend taso-genesis taso-coordd taso-logcheck taso-sim taso-landlock taso-ctl; do
     [[ -x "$BIN/$b" ]] || die "$BIN/$b was not built"
 done
 [[ -x "$BIN/taso-blkd" ]] || die "$BIN/taso-blkd was not built"
@@ -548,6 +558,100 @@ expect "s3's verifier run by the waiting list once" is "$(grep -Ec "$N5_LIST" "$
 expect "s3's verifier run while q still runs (no restart, not the end's settle)" is "$(cat "$W/out/11-n5.watch" 2>/dev/null)" "while q runs"
 expect "s3 finished Exit { code: 0 }" is "$(finished 11-n5 s3)" "Exit { code: 0 }"
 expect "no a- datasets left" is "$(candidates_left)" 0
+
+# ── 12. A reviewer's request while the waiting list's attempt runs ──
+
+# Spec D115, the owner's rules, "a long request" (S4-b).  As case 11: t1
+# and t2 take both verifier slots (20 s each), t3 nominates, its agent
+# exits and it waits on the list; q2, the keeper, runs about 50 s.  t3 is
+# listed, so its owner keeps it open, and when a slot comes free the owner
+# runs t3's verifier (15 s).  One second into that attempt a reviewer asks
+# for t3's held actions (taso-ctl proposals, the decider socket).  The
+# owner answers between the attempt's steps: the answer comes while the
+# attempt still runs, not after it.  (Before rev. 42 the reviewer was told
+# "being opened or closed on this node: ask again".)
+say "12. a reviewer asks for t3's held actions while the waiting list's attempt on t3 runs (predict: exit 0; answered, none held, within 5 s and before t3's attempt has finished; t3 finished 'Exit { code: 0 }'; nothing left)"
+vconf t1 'exec /bin/sleep 20'
+vconf t2 'exec /bin/sleep 20'
+vconf t3 'exec /bin/sleep 15'
+vconf q2 'exit 0'
+config 1 "$W/s4b.json" \
+    "$(vessel t1 17 "$(runtime_json 1 50 Scratch)")" \
+    "$(vessel t2 18 "$(runtime_json 1 50 Scratch)")" \
+    "$(vessel t3 19 "$(runtime_json 4 1000 Scratch)")" \
+    "$(vessel q2 20 "$(runtime_json 50 1000)")"
+S4B_LIST='\] t3: (its verifier is run here by the waiting list|opened here to run its verifier)'
+rm -f "$W/out/12-s4b.ask" "$W/out/12-s4b.list"
+(
+    for _ in $(seq 1800); do
+        if grep -Eq "$S4B_LIST" "$W/out/12-s4b.err" 2>/dev/null; then
+            sleep 1
+            t0=$(date +%s%3N); rc=0
+            "$BIN/taso-ctl" proposals t3 --config "$W/s4b.json" >"$W/out/12-s4b.list" 2>"$W/out/12-s4b.list.err" || rc=$?
+            t1=$(date +%s%3N)
+            if [[ -n "$(finished 12-s4b t3)" ]]; then state="after the attempt"; else state="while the attempt runs"; fi
+            if (( t1 - t0 < 5000 )); then took="in time"; else took="$((t1 - t0)) ms"; fi
+            printf '%s\n%s\n%s\n' "$rc" "$took" "$state" >"$W/out/12-s4b.ask"
+            exit 0
+        fi
+        sleep 0.2
+    done
+    printf 'never\nnever\nnever\n' >"$W/out/12-s4b.ask"
+) &
+WATCH_PID=$!
+wardend 12-s4b 1 "$W/s4b.json"
+wait "$WATCH_PID" 2>/dev/null || true
+expect "exit 0" is "$RC" 0
+expect "the reviewer was answered" is "$(sed -n 1p "$W/out/12-s4b.ask" 2>/dev/null)" 0
+expect "within 5 s" is "$(sed -n 2p "$W/out/12-s4b.ask" 2>/dev/null)" "in time"
+expect "before t3's attempt had finished" is "$(sed -n 3p "$W/out/12-s4b.ask" 2>/dev/null)" "while the attempt runs"
+expect "none held" is "$(tail -n 1 "$W/out/12-s4b.list" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("held"))' 2>/dev/null)" 0
+expect "t3's verifier run by the waiting list once" is "$(grep -Ec "$S4B_LIST" "$W/out/12-s4b.err" || true)" 1
+expect "t3 finished Exit { code: 0 }" is "$(finished 12-s4b t3)" "Exit { code: 0 }"
+expect "no a- datasets left" is "$(candidates_left)" 0
+
+# ── 13. A reviewer's request on a Vessel taken over while it was idle ──
+
+# Spec D115, the owner's rules, "still held" (S4-a).  Node 1 runs u (one
+# turn, then its agent exits) and q3, a keeper of about 40 s: u is listed,
+# so its owner keeps it open under the epoch of its opening, and no run
+# watches for a fence.  Node 2 then takes u over, naming that holding.  A
+# reviewer who asks node 1 for u's held actions is refused: the owner asks
+# the coordinator before it does the request, finds another holder, says
+# so once in the Warden's log and closes the Vessel.  A second request is
+# refused the same way, with no second log line (the owner is fenced).
+say "13. node 2 takes u over while it is open and idle on node 1; a reviewer then asks node 1 for u's held actions, twice (predict: node 2 exit 0, u reborn there; both requests refused as fenced, exit 1; node 1 says 'fenced: Warden 2 holds this Vessel now' once; node 1 exit 0)"
+vconf u 'exit 0'
+vconf q3 'exit 0'
+config 1 "$W/s4a-1.json" \
+    "$(vessel u 21 "$(runtime_json 1 50)")" \
+    "$(vessel q3 22 "$(runtime_json 40 1000)")"
+env timeout 600 "$BIN/taso-wardend" "$W/s4a-1.json" >"$W/out/13-s4a-1.out" 2>"$W/out/13-s4a-1.err" &
+BG_WARDEN=$!
+# u's run has ended (its line on the Warden's stdout): open, no agent.
+for _ in $(seq 300); do
+    grep -q '^u: ' "$W/out/13-s4a-1.out" 2>/dev/null && break
+    sleep 0.2
+done
+expect "u's run ended on node 1 while q3 still runs" test -n "$(grep '^u: ' "$W/out/13-s4a-1.out" 2>/dev/null)" -a -z "$(grep '^q3: ' "$W/out/13-s4a-1.out" 2>/dev/null)"
+UDS=$(dataset_of 13-s4a-1 u); U=${UDS##*/v-}
+UH=""; UE=""
+read -r UH UE < <(owner_of 1 "$U") || true
+expect "node 1 holds u" is "$UH" 1
+config 2 "$W/s4a-2.json" "$(vessel u 21 "$(runtime_json 1 50), \"takeover\": {\"holder\": ${UH:-0}, \"epoch\": ${UE:-0}}")"
+wardend 13-s4a-2 2 "$W/s4a-2.json"
+expect "node 2: exit 0" is "$RC" 0
+expect "u reborn on node 2" is "$(count 13-s4a-2.err '\] u: reborn at epoch')" 1
+for n in 1 2; do
+    R=0
+    "$BIN/taso-ctl" proposals u --config "$W/s4a-1.json" >"$W/out/13-s4a.ask$n" 2>&1 || R=$?
+    expect "request $n to node 1: exit 1" is "$R" 1
+    expect "request $n refused as fenced" is "$(grep -c 'another Warden holds it now (fenced' "$W/out/13-s4a.ask$n" || true)" 1
+done
+expect "node 1 said it once" is "$(count 13-s4a-1.err "\] $U: fenced: Warden 2 holds this Vessel now")" 1
+RC=0; wait "$BG_WARDEN" || RC=$?
+BG_WARDEN=
+expect "node 1: exit 0" is "$RC" 0
 
 # ── Result ──────────────────────────────────────────────────────────
 
