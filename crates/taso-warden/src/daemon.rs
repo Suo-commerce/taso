@@ -7050,7 +7050,7 @@ impl Hold for WardenHold {
     }
 
     /// Kept open: a Vessel a source lists (A-4 (a)), unless it is spent or
-    /// its log has failed or been fenced under a request (D96): then it is
+    /// its log has failed or been fenced under a request: then it is
     /// closed, and what needs it next opens it anew.  A Vessel no source
     /// lists is opened for each request and closed after it, as before
     /// rev. 42.
