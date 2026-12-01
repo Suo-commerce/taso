@@ -39,7 +39,8 @@
 //! - **Kept or not** (2026-11-30).  After each request and each run the
 //!   owner asks [`Hold::keep`] whether the Vessel stays open.  Not one
 //!   whose log failed under the request or the run: it refuses everything
-//!   after (D96's latch), and kept open it would refuse for good.  And not
+//!   after (the Chronicle's own rule once an operation's outcome is unknown),
+//!   and kept open it would refuse for good.  And not
 //!   one its Hold has no reason to keep (the Warden's: a Vessel its sources
 //!   do not list, A-4 (a)).  The owner closes such a Vessel, and the next
 //!   request or run opens it anew, with the full recovery, as every start
@@ -172,7 +173,7 @@ pub trait Hold: Send + Sync + Sized + 'static {
     fn fenced(out: &Self::RunOut) -> bool;
 
     /// Whether the open Vessel stays open: false once its log has failed
-    /// and it refuses everything (D96), or when nothing asks for it to be
+    /// and it refuses everything, or when nothing asks for it to be
     /// kept.  Asked after each request and each run.
     fn keep(&self, vessel: &Self::Vessel) -> bool;
 
