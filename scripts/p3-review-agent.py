@@ -39,9 +39,12 @@ As the host's hand (outside any Vessel):
                                             P: or, if P appears in FILE
                                             first, {"from_log": true})
   sender --socket S --receipt TEXT          on a Vessel's sender socket:
-                                            Open, report Applied with the
-                                            receipt for each; print what
-                                            was listed and answered
+         [--report applied|unknown|none]    Open, report Applied with the
+                                            receipt for each (or Unknown;
+                                            or nothing: listed only); print
+                                            what was listed and answered.
+                                            A Hello refused: exit 1, the
+                                            refusal on stderr
 
 The wire helpers are p3-relay.py's (the reference relay), next to this
 file.
@@ -274,7 +277,10 @@ def sender(args):
         out["effects"].append({"op": e["op"], "provider": e["provider"],
                                "request": e["request"].decode("utf-8", "replace"),
                                "unknown": e["unknown"]})
-        rep = ask(sock, relay.encode_outcome(e["op"], ("Applied", args.receipt.encode())))
+        if args.report == "none":
+            continue
+        result = "Unknown" if args.report == "unknown" else ("Applied", args.receipt.encode())
+        rep = ask(sock, relay.encode_outcome(e["op"], result))
         out["outcomes"].append({"op": e["op"], "refused": rep.get("refused"),
                                 "type": rep["type"]})
     sock.close()
@@ -303,6 +309,7 @@ def main():
     s = sub.add_parser("sender")
     s.add_argument("--socket", required=True)
     s.add_argument("--receipt", required=True)
+    s.add_argument("--report", choices=["applied", "unknown", "none"], default="applied")
     s.add_argument("--timeout", type=float, default=60.0)
     args = p.parse_args()
     sys.exit({"agent": agent, "hello": hello, "cmd": cmd, "sender": sender}[args.role](args) or 0)
