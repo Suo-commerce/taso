@@ -98,21 +98,22 @@
 //! Decide one held action, by the `op` that `proposals` printed (design
 //! §1b, §1c), on the same socket.  `approve` releases it: the Warden
 //! records the release and ships it before it answers, and the Vessel's
-//! sender then finds it on `Open`.  Only an action that is `sealed`, of a
-//! Vessel that is running, can be approved.  `deny` closes it as not
+//! sender then finds it on `Open`.  Only an action that is `sealed` can
+//! be approved; its Vessel need not be running (the Warden serves its
+//! sender whether or not its agent runs).  `deny` closes it as not
 //! applied with the reason (the words after the op; at most 1 KiB), which
 //! its agent reads; nothing is sent.  One JSON line:
 //! `{"vessel", "op", "approved": true, "before"}` or `"denied": true`
 //! (`before`: the same decision was recorded earlier, nothing was
 //! written), `{…, "refused": "<why>"}` when the Warden will not take it
-//! (not a held action, not sealed yet, not running, an earlier effect
-//! unresolved, not shipped), or `{…, "error": "<why>"}` when it could not
+//! (not a held action, not sealed yet, an earlier effect unresolved, not
+//! shipped), or `{…, "error": "<why>"}` when it could not
 //! answer now: the same command may be run again.
 //!
 //! # `resolve`
 //!
-//! An operator's answer for one open effect of a running Vessel (review
-//! fix R (a)): an action released to its sender whose outcome is not
+//! An operator's answer for one open effect of a Vessel, running or not
+//! (review fix R (a)): an action released to its sender whose outcome is not
 //! final, such as one the sender reported `unknown`.  `applied`: it
 //! happened; `not-applied`: it did not; `unknown`: nobody can tell, and
 //! it is closed anyway, never sent or asked about again (P4 spec D34).
