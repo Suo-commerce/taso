@@ -18,8 +18,8 @@ Usage:
   --socket PATH      the socket (default /run/taso/field.sock)
   --declared-file P  each declared key, hex, one per line
                      (default /work/declared.log)
-  --wait-for PATH    after the turns, wait until PATH exists (the Warden
-                     serves the sender socket only while the agent runs)
+  --wait-for PATH    after the turns, wait until PATH exists (a script's
+                     way to hold the agent until its sender is done)
   --keys-file PATH   each released effect's key, hex, one per line
                      (default /work/keys.log)
   --turns T          number of turns (default 1)
