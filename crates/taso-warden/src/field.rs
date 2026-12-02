@@ -12,9 +12,18 @@
 //!   ([`Socket`]).  Only the sender lists (`Open`) and reports
 //!   (`Outcome`); the agent declares and reads its effect's `Result`.  A
 //!   request on the other socket is refused (`NotOnThisSocket`) and
-//!   records nothing.  [`serve_vessel`] serves both at once, every
+//!   records nothing.
+//! - **The agent's socket is the run's; the sender's is the open
+//!   Vessel's** (step 5 of the Warden as a service, spec D115).
+//!   [`serve_vessel`] serves the agent's while the agent runs, every
 //!   connection on its own thread, every request handled by the one
-//!   thread that owns the session.
+//!   thread that owns the session.  A [`SenderService`] serves the
+//!   sender's for the whole time its Vessel is open, agent or not: each
+//!   request is handed to the Vessel's owner, which answers it with
+//!   [`answer_sender`], at once on an idle Vessel and between the
+//!   agent's requests on a running one.  A sender's connection that
+//!   sends nothing for [`SENDER_IDLE`] is closed (S5-c (c1)); the socket
+//!   stays and the sender connects again.
 //! - **Hello first.**  Anything before a `Hello` with this crate's
 //!   [`VERSION`], or a second `Hello`, is refused with `BadHello`.
 //! - **Transcript** entries become `Transcript` records, durable (segment
@@ -136,22 +145,19 @@ impl Socket {
 /// ([`Session`]).
 #[derive(Debug)]
 pub struct Conn {
-    socket: Socket,
     greeted: bool,
 }
 
 impl Conn {
-    /// A new connection on `socket`.
-    pub fn new(socket: Socket) -> Self {
-        Self {
-            socket,
-            greeted: false,
-        }
+    /// A new connection on the agent's socket.
+    pub fn new() -> Self {
+        Self { greeted: false }
     }
+}
 
-    /// The socket it came in on.
-    pub fn socket(&self) -> Socket {
-        self.socket
+impl Default for Conn {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -295,7 +301,7 @@ impl<'v, L: Layers> Session<'v, L> {
             .sum();
         Ok(Self {
             vessel,
-            agent: Conn::new(Socket::Agent),
+            agent: Conn::new(),
             last_sealed_turn,
             transcript,
             unsealed_transcript,
@@ -341,17 +347,45 @@ impl<'v, L: Layers> Session<'v, L> {
         self
     }
 
-    /// Run the work between requests ([`Tick`]), if any.
-    pub fn tick(&mut self) {
-        if let Some(t) = self.ticker.as_deref_mut() {
-            t.tick(self.vessel, self.effects.as_deref_mut());
+    /// A sender's request answered on this session's Vessel and engine,
+    /// as its owner answers one between the agent's requests
+    /// ([`answer_sender`] from the run's [`Tick`]): the tests' way to be
+    /// agent and sender of one Vessel in turn.
+    #[cfg(test)]
+    fn as_sender(&mut self, conn: &mut SenderConn, req: Request) -> Reply {
+        self.after_reply();
+        let before = self.vessel.tail();
+        let reply = match conn.route(req) {
+            Err(reply) => reply,
+            Ok(req) => answer_sender(self.vessel, self.effects.as_deref_mut(), req),
+        };
+        conn.replied(&reply);
+        if self.vessel.tail() != before {
+            self.ledger = crate::effects::ledger_pos(self.vessel).unwrap();
         }
+        reply
     }
 
-    /// The released effects of this session without a terminal outcome
-    /// ([`Effects::unanswered`]); none without an engine.
-    pub fn unanswered(&self) -> usize {
-        self.effects.as_deref().map_or(0, Effects::unanswered)
+    /// Run the work between requests ([`Tick`]), if any.
+    ///
+    /// That work may record effects: a reviewer's approval or denial, a
+    /// sender's report ([`answer_sender`]).  The next Seal's `ledger_pos`
+    /// is the highest `Effect` lsn, so if the log grew it is read again
+    /// from the log (found 2026-12-02: it was moved only after the
+    /// agent's own requests, and a Seal after a reviewer's decision
+    /// recorded the position before it).  If the log cannot be read the
+    /// position stays; the next request that writes fails by name.
+    pub fn tick(&mut self) {
+        let Some(t) = self.ticker.as_deref_mut() else {
+            return;
+        };
+        let before = self.vessel.tail();
+        t.tick(self.vessel, self.effects.as_deref_mut());
+        if self.vessel.tail() != before {
+            if let Ok(pos) = crate::effects::ledger_pos(self.vessel) {
+                self.ledger = pos;
+            }
+        }
     }
 
     /// A Seal whose publish failed before this session started (the
@@ -424,26 +458,19 @@ impl<'v, L: Layers> Session<'v, L> {
 
     /// Answer one request from the agent's connection.
     pub fn handle(&mut self, req: Request) -> Reply {
-        let mut conn = std::mem::replace(&mut self.agent, Conn::new(Socket::Agent));
+        let mut conn = std::mem::take(&mut self.agent);
         let reply = self.handle_as(&mut conn, req);
         self.agent = conn;
         reply
     }
 
-    /// Answer one request from `conn`.  A request the connection's socket
-    /// does not allow ([`Socket::allows`]) is refused (`NotOnThisSocket`)
-    /// and records nothing.
+    /// Answer one request from `conn`, a connection on the agent's
+    /// socket.  A request that socket does not allow ([`Socket::allows`])
+    /// is refused (`NotOnThisSocket`) and records nothing.
     pub fn handle_as(&mut self, conn: &mut Conn, req: Request) -> Reply {
         self.after_reply();
-        if conn.greeted && !conn.socket.allows(&req) {
-            let other = match conn.socket {
-                Socket::Agent => "the Warden's sender socket",
-                Socket::Sender => "the agent's socket",
-            };
-            return error(
-                ErrorCode::NotOnThisSocket,
-                format!("{} belongs on {other}", request_name(&req)),
-            );
+        if conn.greeted && !Socket::Agent.allows(&req) {
+            return not_on_this_socket(Socket::Agent, &req);
         }
         if self.adopting
             && conn.greeted
@@ -602,65 +629,9 @@ impl<'v, L: Layers> Session<'v, L> {
                     Err(e) => vessel_error(e),
                 }
             }
-            (true, Request::Outcome { op, result }) => {
-                let Some(fx) = self.effects.as_deref_mut() else {
-                    return Reply::Outcome {
-                        op,
-                        refused: Some("no effect engine".into()),
-                    };
-                };
-                let answer = match result {
-                    Outcome::Applied { receipt } => Answer::Applied { receipt },
-                    Outcome::NotApplied { reason } => Answer::NotApplied { reason },
-                    Outcome::Unknown => Answer::Unknown,
-                };
-                let before = self.vessel.tail();
-                let r = fx.report(self.vessel, OpId::new(op), &answer);
-                if self.vessel.tail() != before {
-                    self.ledger = self.vessel.tail().lsn;
-                }
-                match r {
-                    Ok(()) => Reply::Outcome { op, refused: None },
-                    Err(crate::effects::ReportError::NotReleased(_)) => Reply::Outcome {
-                        op,
-                        refused: Some(format!(
-                            "op {op} is not a released, unsettled effect of this vessel"
-                        )),
-                    },
-                    Err(crate::effects::ReportError::Vessel(e)) => vessel_error(e),
-                }
-            }
-            (true, Request::Open) => {
-                // Anything released but not yet shipped (an adoption whose
-                // ship failed) gets one more try; until it lands it is not
-                // listed.
-                if let Some(fx) = self.effects.as_deref_mut() {
-                    let _ = fx.ship_unlisted(self.vessel);
-                }
-                let Some(fx) = self.effects.as_deref_mut() else {
-                    return Reply::Open {
-                        effects: Vec::new(),
-                    };
-                };
-                match fx.hand_out(self.vessel) {
-                    Ok(released) => Reply::Open {
-                        effects: released
-                            .into_iter()
-                            .map(|(r, before)| OpenEffect {
-                                op: r.intent.op.get(),
-                                provider: r.intent.provider,
-                                request: r.intent.request,
-                                retry: r.intent.retry,
-                                consequence: r.intent.consequence,
-                                authority: r.intent.authority,
-                                // Reconciled unknown, or listed before
-                                // (a sender that crashed, the Warden up).
-                                unknown: before,
-                            })
-                            .collect(),
-                    },
-                    Err(e) => vessel_error(e),
-                }
+            // Refused above: the sender's two requests.
+            (true, req @ (Request::Outcome { .. } | Request::Open)) => {
+                not_on_this_socket(Socket::Agent, &req)
             }
             (true, Request::TurnEnd { turn, quiescent }) => self.turn_end(turn, quiescent),
             (true, Request::Fork { seal }) => Reply::Fork {
@@ -938,6 +909,19 @@ fn error(code: ErrorCode, message: String) -> Reply {
     Reply::Error { code, message }
 }
 
+/// The refusal of `req`, which came in on `socket` and belongs on the
+/// other one.
+fn not_on_this_socket(socket: Socket, req: &Request) -> Reply {
+    let other = match socket {
+        Socket::Agent => "the Warden's sender socket",
+        Socket::Sender => "the agent's socket",
+    };
+    error(
+        ErrorCode::NotOnThisSocket,
+        format!("{} belongs on {other}", request_name(req)),
+    )
+}
+
 fn vessel_error(e: VesselError) -> Reply {
     let code = match &e {
         VesselError::Closed { .. } => ErrorCode::Closed,
@@ -973,6 +957,182 @@ fn at(seal: Option<u64>) -> SealAt {
     }
 }
 
+// ── The sender's requests ───────────────────────────────────────────
+
+/// What a sender asks its Vessel's owner: the sender socket's three
+/// requests, once its connection has found them in order
+/// ([`SenderConn::route`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SenderRequest {
+    /// The greeting: answered with the last sealed turn.
+    Hello,
+    /// List the released actions that wait for an outcome.
+    Open,
+    /// Report what became of one.
+    Outcome {
+        /// The action's op id.
+        op: u64,
+        /// What the sender saw.
+        result: Outcome,
+    },
+}
+
+impl SenderRequest {
+    /// Its name on the wire, for a refusal or a log line.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SenderRequest::Hello => "Hello",
+            SenderRequest::Open => "Open",
+            SenderRequest::Outcome { .. } => "Outcome",
+        }
+    }
+}
+
+/// One connection on the sender's socket: what is its own (whether it
+/// has greeted), as [`Conn`] is for the agent's.
+#[derive(Debug, Default)]
+pub struct SenderConn {
+    greeted: bool,
+}
+
+impl SenderConn {
+    /// A new connection.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// What `req` asks of the Vessel's owner, or the reply this
+    /// connection gives itself: the rules that need no Vessel (Hello
+    /// first, with this crate's [`VERSION`], and once; an agent's request
+    /// belongs on the agent's socket).  A `Hello` handed on is not yet a
+    /// greeting: [`SenderConn::replied`] makes it one.
+    pub fn route(&self, req: Request) -> Result<SenderRequest, Reply> {
+        if self.greeted && !Socket::Sender.allows(&req) {
+            return Err(not_on_this_socket(Socket::Sender, &req));
+        }
+        match (self.greeted, req) {
+            (false, Request::Hello { version }) if version == VERSION => Ok(SenderRequest::Hello),
+            (false, Request::Hello { version }) => Err(error(
+                ErrorCode::BadHello,
+                format!(
+                    "protocol version {version} is not supported; this Warden speaks {VERSION}"
+                ),
+            )),
+            (false, _) => Err(error(
+                ErrorCode::BadHello,
+                "the first request must be Hello".into(),
+            )),
+            (true, Request::Hello { .. }) => {
+                Err(error(ErrorCode::BadHello, "already greeted".into()))
+            }
+            (true, Request::Open) => Ok(SenderRequest::Open),
+            (true, Request::Outcome { op, result }) => Ok(SenderRequest::Outcome { op, result }),
+            (true, req) => Err(not_on_this_socket(Socket::Sender, &req)),
+        }
+    }
+
+    /// The owner answered a request this connection handed on: a `Hello`
+    /// answered with a `Hello` is the greeting.  A refused one (a fenced
+    /// Warden, a Vessel that could not be opened) is not: the sender's
+    /// next request must be a `Hello` again.
+    pub fn replied(&mut self, reply: &Reply) {
+        if matches!(reply, Reply::Hello { .. }) {
+            self.greeted = true;
+        }
+    }
+}
+
+/// Answer one request of a sender, on the thread that owns `vessel`: its
+/// owner's, whether the Vessel is idle or its agent runs (step 5 of the
+/// Warden as a service; before it, the run's [`Session`] answered these
+/// and nobody did between runs).
+///
+/// - `Hello` says the last turn sealed, as the agent's does (the birth
+///   Seal is no turn).
+/// - `Open` first gives anything released and not yet shipped (an
+///   adoption whose ship failed) one more try, since until it lands it
+///   is not listed; then lists what waits, each with whether it may have
+///   been acted on already ([`Effects::hand_out`]).
+/// - `Outcome` settles the action ([`Effects::report`]), or is refused
+///   by name if `op` is not a released, unsettled action of this Vessel.
+///
+/// Without an engine nothing is listed and a report is refused.
+pub fn answer_sender<L: Layers>(
+    vessel: &mut Vessel<L>,
+    effects: Option<&mut Effects>,
+    req: SenderRequest,
+) -> Reply {
+    match req {
+        SenderRequest::Hello => {
+            let frames = match vessel.chronicle().frames() {
+                Ok(f) => f,
+                Err(e) => return vessel_error(VesselError::Chronicle(ChronicleError::Segment(e))),
+            };
+            let summary = match crate::summary::Summary::of(&frames) {
+                Ok(s) => s,
+                Err((lsn, error)) => return vessel_error(VesselError::Decode { lsn, error }),
+            };
+            Reply::Hello {
+                version: VERSION,
+                last_sealed_turn: summary
+                    .seal
+                    .map(|s| s.turn.get())
+                    .filter(|&t| t != BIRTH_TURN.get()),
+            }
+        }
+        SenderRequest::Outcome { op, result } => {
+            let Some(fx) = effects else {
+                return Reply::Outcome {
+                    op,
+                    refused: Some("no effect engine".into()),
+                };
+            };
+            let answer = match result {
+                Outcome::Applied { receipt } => Answer::Applied { receipt },
+                Outcome::NotApplied { reason } => Answer::NotApplied { reason },
+                Outcome::Unknown => Answer::Unknown,
+            };
+            match fx.report(vessel, OpId::new(op), &answer) {
+                Ok(()) => Reply::Outcome { op, refused: None },
+                Err(crate::effects::ReportError::NotReleased(_)) => Reply::Outcome {
+                    op,
+                    refused: Some(format!(
+                        "op {op} is not a released, unsettled effect of this vessel"
+                    )),
+                },
+                Err(crate::effects::ReportError::Vessel(e)) => vessel_error(e),
+            }
+        }
+        SenderRequest::Open => {
+            let Some(fx) = effects else {
+                return Reply::Open {
+                    effects: Vec::new(),
+                };
+            };
+            let _ = fx.ship_unlisted(vessel);
+            match fx.hand_out(vessel) {
+                Ok(released) => Reply::Open {
+                    effects: released
+                        .into_iter()
+                        .map(|(r, before)| OpenEffect {
+                            op: r.intent.op.get(),
+                            provider: r.intent.provider,
+                            request: r.intent.request,
+                            retry: r.intent.retry,
+                            consequence: r.intent.consequence,
+                            authority: r.intent.authority,
+                            // Reconciled unknown, or listed before
+                            // (a sender that crashed, the Warden up).
+                            unknown: before,
+                        })
+                        .collect(),
+                },
+                Err(e) => vessel_error(e),
+            }
+        }
+    }
+}
+
 // ── Serving ─────────────────────────────────────────────────────────
 
 /// Why a connection ended.
@@ -982,6 +1142,9 @@ pub enum Ended {
     Closed,
     /// A broken frame or a socket error.
     Broken(ProtocolError),
+    /// A sender's connection that sent nothing for [`SENDER_IDLE`]: the
+    /// Warden closed it (S5-c (c1)).
+    Idle,
 }
 
 /// Serve one connection until it ends.  Every request gets exactly one
@@ -1006,7 +1169,7 @@ pub fn serve<S: Read + Write, L: Layers>(stream: &mut S, session: &mut Session<'
     ended
 }
 
-/// What one connection of [`serve_vessel`] came to.
+/// What one connection of [`serve_vessel`] or a [`SenderService`] came to.
 #[derive(Debug)]
 pub struct ConnEnded {
     /// Which socket it came in on.
@@ -1016,7 +1179,7 @@ pub struct ConnEnded {
 }
 
 /// What happens on a Vessel's sockets that its Warden reports in its own
-/// log ([`serve_vessel`]).
+/// log ([`serve_vessel`], [`SenderService`]).
 #[derive(Debug)]
 pub enum ServeEvent<'a> {
     /// A connection ended.
@@ -1035,7 +1198,8 @@ pub enum ServeEvent<'a> {
     /// A connection was refused: its socket already had
     /// [`MAX_CONNECTIONS_PER_SOCKET`] open, or no thread could be started
     /// for it (review fix, 2026-11-07).  Reported at the 1st, 2nd, 4th,
-    /// 8th … refusal of a serve, so a flood does not flood the log.
+    /// 8th … refusal of a serve (of a sender's service: of its whole
+    /// life), so a flood does not flood the log.
     Refused {
         /// The socket it came to.
         socket: Socket,
@@ -1043,13 +1207,6 @@ pub enum ServeEvent<'a> {
         open: usize,
         /// Refusals so far in this serve.
         refused: u64,
-    },
-    /// The agent is gone and the serve goes on for the sender alone:
-    /// released actions wait for their outcome (design §1f).  Reported
-    /// once, when the wait begins.
-    Waiting {
-        /// How many wait.
-        unanswered: usize,
     },
 }
 
@@ -1072,11 +1229,23 @@ pub const MAX_CONNECTIONS_PER_SOCKET: usize = 16;
 pub const FRAME_BUDGET: usize = 2 * taso_core::frame::MAX_FRAME as usize;
 
 /// How long a frame may take from its length to its last byte (audit
-/// 2026-11-16, S5).  Waiting for the next frame has no limit: an idle
-/// connection is fine.  A stalled frame held its connection's thread and
-/// its memory without end; now it closes its connection.  Far above what
-/// a Seal's filesystem freeze or a slow agent takes.
+/// 2026-11-16, S5).  On the agent's socket, waiting for the next frame
+/// has no limit: an idle connection is fine there, it ends with its run.
+/// A stalled frame held its connection's thread and its memory without
+/// end; now it closes its connection.  Far above what a Seal's filesystem
+/// freeze or a slow agent takes.
 pub const FRAME_TIME: Duration = Duration::from_secs(60);
+
+/// How long a sender's connection may send nothing before the Warden
+/// closes it (S5-c (c1), 2026-12-02).  The sender's socket is served for
+/// the whole time its Vessel is open, so the end of a run no longer cuts
+/// its connections: without this, sixteen forgotten ones
+/// ([`MAX_CONNECTIONS_PER_SOCKET`]) would keep the real sender out until
+/// the Warden restarted.  Only the connection is closed; the socket
+/// stays, and a sender connects again at once.  Nothing is lost by it:
+/// the Vessel's engine still knows what it handed out, and an outcome is
+/// taken on any connection.
+pub const SENDER_IDLE: Duration = Duration::from_secs(600);
 
 /// A socket's [`FRAME_BUDGET`], shared by its connections.
 #[derive(Default)]
@@ -1102,26 +1271,62 @@ impl Drop for Taken<'_> {
     }
 }
 
-/// A request as [`recv_bounded`] read it (or why its body is not one),
-/// and its bytes, taken from the socket's budget.
-type Bounded<'b> = (Result<Request, ProtocolError>, Taken<'b>);
+/// What [`recv_bounded`] found on a connection.
+enum Next<'b> {
+    /// A request (or why its body is not one), and its bytes, taken from
+    /// the socket's budget.
+    Frame(Result<Request, ProtocolError>, Taken<'b>),
+    /// The peer closed the connection between frames.
+    Closed,
+    /// No frame began within the idle limit.
+    Idle,
+}
 
 /// The next request on `stream` as [`recv_request`] reads it, within
-/// `budget` and [`FRAME_TIME`]: `Ok(None)` at a clean end.  The bytes
-/// stay taken until the returned [`Taken`] is dropped (after the reply).
+/// `budget` and `frame_time`.  The bytes stay taken until the returned
+/// [`Taken`] is dropped (after the reply).  A frame must begin within
+/// `idle` of the call, if a limit is given ([`SENDER_IDLE`]); once its
+/// first byte is here it has `frame_time` for the rest, its length
+/// included.
 fn recv_bounded<'b>(
     stream: &mut UnixStream,
     budget: &'b Budget,
     frame_time: Duration,
-) -> Result<Option<Bounded<'b>>, ProtocolError> {
+    idle: Option<Duration>,
+) -> Result<Next<'b>, ProtocolError> {
+    let timed_out = |e: &io::Error| {
+        matches!(
+            e.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        )
+    };
     let mut len = [0u8; 4];
     let mut got = 0;
+    stream.set_read_timeout(idle)?;
     while got < 4 {
         match stream.read(&mut len[got..]) {
-            Ok(0) if got == 0 => return Ok(None),
+            Ok(0) if got == 0 => return Ok(Next::Closed),
             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-            Ok(n) => got += n,
+            Ok(n) => {
+                if got == 0 {
+                    // The frame has begun: the rest of its length is
+                    // held to the frame's time, not the idle limit.
+                    stream.set_read_timeout(Some(frame_time))?;
+                }
+                got += n;
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if got == 0 && idle.is_some() && timed_out(&e) => return Ok(Next::Idle),
+            Err(e) if timed_out(&e) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "a frame's length not whole within {}s ({got} of 4 bytes arrived)",
+                        frame_time.as_secs()
+                    ),
+                )
+                .into())
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -1169,10 +1374,10 @@ fn recv_bounded<'b>(
         }
         Ok(())
     })();
-    // Between frames, a connection waits without limit.
+    // The next call sets the wait for the next frame.
     stream.set_read_timeout(None)?;
     result?;
-    Ok(Some((Request::decode(&body), taken)))
+    Ok(Next::Frame(Request::decode(&body), taken))
 }
 
 enum Msg {
@@ -1187,15 +1392,15 @@ enum Msg {
     },
 }
 
-/// Serve a Vessel's two sockets (C5) until `stop` says so and the agent's
-/// connections have ended; then the sender's connections are closed.
+/// Serve a Vessel's agent socket (C5) until `stop` says so and the
+/// agent's connections have ended.
 ///
-/// Unless `linger` says to wait and released actions still have no
-/// terminal outcome ([`Effects::unanswered`]): then the sender's socket
-/// goes on being served, the agent's no more, until the sender has
-/// answered each or `linger` says no (design §1f: a run that will not be
-/// started again is the sender's last chance to report, and an action
-/// nobody could report on stays open for good).
+/// The sender's socket is not served here: its Vessel's owner serves it
+/// for the whole time the Vessel is open ([`SenderService`]), and its
+/// requests reach a running Vessel as work between the agent's
+/// ([`Session::tick`]).  So this returns when the agent is done, whether
+/// or not a released action still waits for its outcome (before step 5
+/// of the Warden as a service it could go on for the sender alone).
 ///
 /// Each connection has its own thread, which only reads and writes
 /// frames; every request is handled here, by the one thread that owns
@@ -1208,124 +1413,76 @@ enum Msg {
 pub fn serve_vessel<L: Layers>(
     session: &mut Session<'_, L>,
     agent: &FieldSocket,
-    sender: &FieldSocket,
     stop: &dyn Fn() -> bool,
-    linger: &dyn Fn() -> bool,
     tick: Duration,
     on_event: &mut dyn FnMut(ServeEvent<'_>),
 ) -> io::Result<()> {
     use std::collections::BTreeMap;
     use std::sync::mpsc;
     agent.listener.set_nonblocking(true)?;
-    sender.listener.set_nonblocking(true)?;
     let (tx, rx) = mpsc::channel::<Msg>();
-    let budgets = [Budget::default(), Budget::default()];
-    let budgets = &budgets;
+    let budget = Budget::default();
+    let budget = &budget;
     std::thread::scope(|scope| -> io::Result<()> {
         let mut conns: BTreeMap<u64, (Conn, UnixStream)> = BTreeMap::new();
         let mut next_id = 0u64;
         let mut refused = 0u64;
-        let mut closing = false;
         let mut failed: Option<io::Error> = None;
-        let mut said_waiting = false;
-        let mut closed_at: Option<Instant> = None;
         loop {
-            let stopped = stop();
-            let agent_open = conns.values().any(|(c, _)| c.socket == Socket::Agent);
-            // The agent is gone; the sender still owes answers.
-            let waiting = stopped
-                && !agent_open
-                && !closing
-                && failed.is_none()
-                && linger()
-                && session.unanswered() > 0;
-            if waiting && !said_waiting {
-                said_waiting = true;
-                on_event(ServeEvent::Waiting {
-                    unanswered: session.unanswered(),
-                });
-            }
-            // New connections, unless stopping (or accepting failed);
-            // while waiting, the sender's only.
-            if (!stopped || waiting) && failed.is_none() {
-                let both = [(agent, Socket::Agent), (sender, Socket::Sender)];
-                let listeners = if stopped { &both[1..] } else { &both[..] };
-                for &(listener, socket) in listeners {
-                    loop {
-                        match listener.listener.accept() {
-                            Ok((stream, _)) => {
-                                let open =
-                                    conns.values().filter(|(c, _)| c.socket == socket).count();
-                                let started = if open >= MAX_CONNECTIONS_PER_SOCKET {
-                                    None
-                                } else {
-                                    stream.set_nonblocking(false)?;
-                                    let id = next_id;
-                                    let kept = stream.try_clone()?;
-                                    let tx = tx.clone();
-                                    let budget = match socket {
-                                        Socket::Agent => &budgets[0],
-                                        Socket::Sender => &budgets[1],
-                                    };
-                                    std::thread::Builder::new()
-                                        .name(format!("field-{id}"))
-                                        .spawn_scoped(scope, move || {
-                                            connection(id, stream, tx, budget, FRAME_TIME)
-                                        })
-                                        .ok()
-                                        .map(|_| (id, kept))
-                                };
-                                match started {
-                                    Some((id, kept)) => {
-                                        next_id += 1;
-                                        conns.insert(id, (Conn::new(socket), kept));
-                                    }
-                                    None => {
-                                        // Closed now: the agent sees it end.
-                                        refused += 1;
-                                        if refused.is_power_of_two() {
-                                            on_event(ServeEvent::Refused {
-                                                socket,
-                                                open,
-                                                refused,
-                                            });
-                                        }
+            // New connections, unless stopping (or accepting failed).
+            if !stop() && failed.is_none() {
+                loop {
+                    match agent.listener.accept() {
+                        Ok((stream, _)) => {
+                            let open = conns.len();
+                            let started = if open >= MAX_CONNECTIONS_PER_SOCKET {
+                                None
+                            } else {
+                                stream.set_nonblocking(false)?;
+                                let id = next_id;
+                                let kept = stream.try_clone()?;
+                                let tx = tx.clone();
+                                std::thread::Builder::new()
+                                    .name(format!("field-{id}"))
+                                    .spawn_scoped(scope, move || {
+                                        connection(id, stream, tx, budget, FRAME_TIME)
+                                    })
+                                    .ok()
+                                    .map(|_| (id, kept))
+                            };
+                            match started {
+                                Some((id, kept)) => {
+                                    next_id += 1;
+                                    conns.insert(id, (Conn::new(), kept));
+                                }
+                                None => {
+                                    // Closed now: the agent sees it end.
+                                    refused += 1;
+                                    if refused.is_power_of_two() {
+                                        on_event(ServeEvent::Refused {
+                                            socket: Socket::Agent,
+                                            open,
+                                            refused,
+                                        });
                                     }
                                 }
                             }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                            Err(e) => {
-                                // Every connection's thread must end before
-                                // the scope can: close them all.
-                                for (_, stream) in conns.values() {
-                                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                                }
-                                closing = true;
-                                failed = Some(e);
-                                break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) => {
+                            // Every connection's thread must end before
+                            // the scope can: close them all.
+                            for (_, stream) in conns.values() {
+                                let _ = stream.shutdown(std::net::Shutdown::Both);
                             }
+                            failed = Some(e);
+                            break;
                         }
                     }
                 }
-            } else if !closing && !agent_open {
-                // The agent is done: close the senders' connections.  Only
-                // their reading side at first, so that a reply already on
-                // its way (to the report that ended a wait) still arrives.
-                closing = true;
-                closed_at = Some(Instant::now());
-                for (_, stream) in conns.values() {
-                    let _ = stream.shutdown(std::net::Shutdown::Read);
-                }
-            }
-            // A connection that does not take its reply is cut.
-            if closed_at.is_some_and(|t| t.elapsed() >= CLOSE_GRACE) {
-                closed_at = None;
-                for (_, stream) in conns.values() {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                }
-            }
-            if closing && conns.is_empty() {
+            } else if conns.is_empty() {
+                // The agent is done.
                 return failed.map_or(Ok(()), Err);
             }
             match rx.recv_timeout(tick) {
@@ -1351,9 +1508,9 @@ pub fn serve_vessel<L: Layers>(
                     session.after_reply();
                 }
                 Ok(Msg::End { id, ended }) => {
-                    if let Some((conn, _)) = conns.remove(&id) {
+                    if conns.remove(&id).is_some() {
                         on_event(ServeEvent::Ended(ConnEnded {
-                            socket: conn.socket,
+                            socket: Socket::Agent,
                             ended,
                         }));
                     }
@@ -1368,12 +1525,9 @@ pub fn serve_vessel<L: Layers>(
     Ok(())
 }
 
-/// How long a connection being closed has to take a reply already
-/// written for it, before it is cut.
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
-
-/// One connection's thread: frames in, requests to the owner, replies out,
-/// within its socket's `budget` and `frame_time` ([`recv_bounded`]).
+/// One agent connection's thread: frames in, requests to the session's
+/// thread, replies out, within its socket's `budget` and `frame_time`
+/// ([`recv_bounded`]).
 fn connection(
     id: u64,
     mut stream: UnixStream,
@@ -1382,9 +1536,9 @@ fn connection(
     frame_time: Duration,
 ) {
     let ended = loop {
-        let (req, _taken) = match recv_bounded(&mut stream, budget, frame_time) {
-            Ok(None) => break Ended::Closed,
-            Ok(Some(got)) => got,
+        let (req, _taken) = match recv_bounded(&mut stream, budget, frame_time, None) {
+            Ok(Next::Closed | Next::Idle) => break Ended::Closed,
+            Ok(Next::Frame(req, taken)) => (req, taken),
             Err(e) => break Ended::Broken(e),
         };
         let reply = match req {
@@ -1417,6 +1571,290 @@ fn connection(
     let _ = tx.send(Msg::End { id, ended });
 }
 
+// ── The sender's socket ─────────────────────────────────────────────
+
+/// How a [`SenderService`] hands a request to its Vessel's owner and gets
+/// the reply.  It blocks until the owner has answered.  `None`: the owner
+/// is gone (the Vessel is being closed); the connection ends.
+pub type AskOwner = dyn Fn(SenderRequest) -> Option<Reply> + Send + Sync;
+
+/// How a [`SenderService`] reports what happens on its socket
+/// ([`ServeEvent`]), from its own threads.
+pub type OnSenderEvent = dyn for<'a> Fn(ServeEvent<'a>) + Send + Sync;
+
+/// What a [`SenderService`]'s threads share.
+struct SenderShared {
+    listener: UnixListener,
+    ask: Box<AskOwner>,
+    on_event: Box<OnSenderEvent>,
+    idle: Duration,
+    frame_time: Duration,
+    budget: Budget,
+    closing: std::sync::atomic::AtomicBool,
+    /// Each open connection's stream, to cut it at the close.
+    conns: Mutex<std::collections::BTreeMap<u64, UnixStream>>,
+}
+
+impl SenderShared {
+    fn conns(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, UnixStream>> {
+        self.conns.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn closing(&self) -> bool {
+        self.closing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The sender's socket of one open Vessel (step 5 of the Warden as a
+/// service): bound when the Vessel's owner opens it and served until the
+/// owner closes it, whether or not the agent runs.
+///
+/// One thread accepts; each connection has its own, which reads and
+/// writes frames and answers by itself what needs no Vessel
+/// ([`SenderConn::route`], a malformed body).  Every other request is
+/// handed to the owner ([`AskOwner`]), so the Vessel's Chronicle keeps
+/// one writer; the owner answers it with [`answer_sender`].
+///
+/// The socket's limits: [`MAX_CONNECTIONS_PER_SOCKET`] connections (one
+/// more is accepted and closed at once), [`FRAME_BUDGET`] bytes of
+/// requests at once, [`FRAME_TIME`] for a frame, and [`SENDER_IDLE`]
+/// between frames.
+pub struct SenderService {
+    path: PathBuf,
+    shared: std::sync::Arc<SenderShared>,
+    acceptor: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SenderService {
+    /// Bind the sender's socket at `path` (mode 0600; a stale socket is
+    /// replaced, as [`FieldSocket::bind`] does) and serve it.
+    pub fn start(
+        path: impl AsRef<Path>,
+        ask: Box<AskOwner>,
+        on_event: Box<OnSenderEvent>,
+    ) -> io::Result<Self> {
+        Self::start_with(path, ask, on_event, SENDER_IDLE, FRAME_TIME)
+    }
+
+    /// [`SenderService::start`] with its two times given (a test's are
+    /// short).
+    pub fn start_with(
+        path: impl AsRef<Path>,
+        ask: Box<AskOwner>,
+        on_event: Box<OnSenderEvent>,
+        idle: Duration,
+        frame_time: Duration,
+    ) -> io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let listener = bind_listener(&path)?;
+        let shared = std::sync::Arc::new(SenderShared {
+            listener,
+            ask,
+            on_event,
+            idle,
+            frame_time,
+            budget: Budget::default(),
+            closing: std::sync::atomic::AtomicBool::new(false),
+            conns: Mutex::new(Default::default()),
+        });
+        let theirs = shared.clone();
+        let acceptor = std::thread::Builder::new()
+            .name("sender-accept".into())
+            .spawn(move || accept_senders(&theirs));
+        match acceptor {
+            Ok(acceptor) => Ok(Self {
+                path,
+                shared,
+                acceptor: Some(acceptor),
+            }),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                Err(e)
+            }
+        }
+    }
+
+    /// The socket's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// How many connections are open now.
+    pub fn connections(&self) -> usize {
+        self.shared.conns().len()
+    }
+
+    /// Stop serving: nothing more is accepted, every connection is
+    /// closed, and the socket's file is removed.  Returns when the
+    /// accepting thread has ended.  A connection's thread ends by itself:
+    /// at once if it was waiting for a request; if its request is with
+    /// the owner, when the owner has answered or is gone (it is not
+    /// waited for, since the owner may be the one closing).  Only the
+    /// reading side is shut here, so a reply already on its way still
+    /// arrives: an owner that closes its Vessel right after the report
+    /// that left nothing waiting has answered that report.  A peer that
+    /// does not take its reply holds its thread for the frame's time at
+    /// most.
+    pub fn close(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        let Some(acceptor) = self.acceptor.take() else {
+            return;
+        };
+        self.shared
+            .closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Wakes the accept: a listening socket shut down refuses it.
+        let _ = rustix::net::shutdown(&self.shared.listener, rustix::net::Shutdown::Both);
+        let _ = acceptor.join();
+        for (_, stream) in std::mem::take(&mut *self.shared.conns()) {
+            let _ = stream.shutdown(std::net::Shutdown::Read);
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for SenderService {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A [`SenderService`]'s accepting thread.
+fn accept_senders(shared: &std::sync::Arc<SenderShared>) {
+    let mut next_id = 0u64;
+    let mut refused = 0u64;
+    loop {
+        let stream = match shared.listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // The close, or a listener that failed: either way nothing
+            // more is accepted.  What is open stays served until the
+            // close.
+            Err(_) => return,
+        };
+        if shared.closing() {
+            return;
+        }
+        // A reply its peer does not take is given up after the frame's
+        // time: its thread is not held without end.
+        let _ = stream.set_write_timeout(Some(shared.frame_time));
+        let open = shared.conns().len();
+        let started = (open < MAX_CONNECTIONS_PER_SOCKET)
+            .then(|| stream.try_clone().ok())
+            .flatten()
+            .and_then(|kept| {
+                let id = next_id;
+                // Listed before its thread runs, so the thread's own
+                // removal at its end always finds it.
+                shared.conns().insert(id, kept);
+                let theirs = shared.clone();
+                let spawned = std::thread::Builder::new()
+                    .name(format!("sender-{id}"))
+                    .spawn(move || sender_connection(id, stream, &theirs));
+                if spawned.is_err() {
+                    shared.conns().remove(&id);
+                }
+                spawned.ok()
+            });
+        match started {
+            Some(_) => next_id += 1,
+            None => {
+                // Closed now: the sender sees it end.
+                refused += 1;
+                if refused.is_power_of_two() {
+                    (shared.on_event)(ServeEvent::Refused {
+                        socket: Socket::Sender,
+                        open,
+                        refused,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// One sender connection's thread: frames in, requests to the Vessel's
+/// owner, replies out, within the socket's limits.
+fn sender_connection(id: u64, mut stream: UnixStream, shared: &SenderShared) {
+    let mut conn = SenderConn::new();
+    let ended = loop {
+        let next = recv_bounded(
+            &mut stream,
+            &shared.budget,
+            shared.frame_time,
+            Some(shared.idle),
+        );
+        let (req, _taken) = match next {
+            Ok(Next::Closed) => break Ended::Closed,
+            Ok(Next::Idle) => break Ended::Idle,
+            Ok(Next::Frame(req, taken)) => (req, taken),
+            Err(e) => break Ended::Broken(e),
+        };
+        let reply = match req {
+            Ok(req) => match conn.route(req) {
+                Err(reply) => reply,
+                Ok(req) => {
+                    let name = req.name();
+                    let Some(reply) = (shared.ask)(req) else {
+                        break Ended::Closed;
+                    };
+                    conn.replied(&reply);
+                    if let Reply::Error {
+                        code: ErrorCode::Fenced,
+                        message,
+                    } = &reply
+                    {
+                        (shared.on_event)(ServeEvent::Fenced {
+                            request: name,
+                            message,
+                        });
+                    }
+                    reply
+                }
+            },
+            Err(ProtocolError::Malformed { at, why }) => {
+                error(ErrorCode::Malformed, format!("byte {at}: {why}"))
+            }
+            Err(e) => break Ended::Broken(e),
+        };
+        if let Err(e) = send_reply(&mut stream, &reply) {
+            break Ended::Broken(e);
+        }
+    };
+    // Closed, whoever ended it: the peer of an idle connection sees it.
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    // At the close the list is already empty and the close is not
+    // reported connection by connection.
+    if shared.conns().remove(&id).is_some() {
+        (shared.on_event)(ServeEvent::Ended(ConnEnded {
+            socket: Socket::Sender,
+            ended,
+        }));
+    }
+}
+
+/// Bind a Unix socket at `path`, mode 0600.  A stale socket left by a
+/// crashed Warden is replaced; any other file at `path` is an error.
+fn bind_listener(path: &Path) -> io::Result<UnixListener> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path)?,
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} exists and is not a socket", path.display()),
+            ))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 /// A Vessel's Field socket.
 pub struct FieldSocket {
     path: PathBuf,
@@ -1428,19 +1866,7 @@ impl FieldSocket {
     /// crashed Warden is replaced; any other file at `path` is an error.
     pub fn bind(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(&path)?,
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} exists and is not a socket", path.display()),
-                ))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        let listener = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let listener = bind_listener(&path)?;
         Ok(Self { path, listener })
     }
 
@@ -1519,11 +1945,8 @@ mod tests {
     }
 
     /// A greeted connection on the sender socket.
-    fn sender() -> Conn {
-        Conn {
-            socket: Socket::Sender,
-            greeted: true,
-        }
+    fn sender() -> SenderConn {
+        SenderConn { greeted: true }
     }
 
     fn is_error(r: &Reply, code: ErrorCode) -> bool {
@@ -2286,7 +2709,7 @@ mod tests {
             }
         ));
         assert!(matches!(
-            s.handle_as(
+            s.as_sender(
                 &mut sender(),
                 Request::Outcome {
                     op: 1,
@@ -2299,7 +2722,7 @@ mod tests {
             }
         ));
         assert_eq!(
-            s.handle_as(&mut sender(), Request::Open),
+            s.as_sender(&mut sender(), Request::Open),
             Reply::Open {
                 effects: Vec::new()
             }
@@ -2335,7 +2758,7 @@ mod tests {
             }
         );
         assert_eq!(
-            s.handle_as(&mut sender(), Request::Open),
+            s.as_sender(&mut sender(), Request::Open),
             Reply::Open {
                 effects: vec![OpenEffect {
                     op: 1,
@@ -2353,7 +2776,7 @@ mod tests {
         );
         let tail = s.vessel.tail();
         assert!(matches!(
-            s.handle_as(
+            s.as_sender(
                 &mut sender(),
                 Request::Outcome {
                     op: 7,
@@ -2367,7 +2790,7 @@ mod tests {
         ));
         assert_eq!(s.vessel.tail(), tail, "a refused report records nothing");
         assert_eq!(
-            s.handle_as(
+            s.as_sender(
                 &mut sender(),
                 Request::Outcome {
                     op: 1,
@@ -2382,7 +2805,7 @@ mod tests {
             }
         );
         assert_eq!(
-            s.handle_as(&mut sender(), Request::Open),
+            s.as_sender(&mut sender(), Request::Open),
             Reply::Open {
                 effects: Vec::new()
             }
@@ -2425,13 +2848,13 @@ mod tests {
             }
         );
         assert_eq!(
-            s.handle_as(&mut sender(), Request::Open),
+            s.as_sender(&mut sender(), Request::Open),
             Reply::Open {
                 effects: Vec::new()
             }
         );
         assert!(matches!(
-            s.handle_as(
+            s.as_sender(
                 &mut sender(),
                 Request::Outcome {
                     op: 1,
@@ -2622,7 +3045,7 @@ mod tests {
             panic!("c1 not promoted")
         };
         assert_eq!(adopted.len(), 1, "the action is adopted once, not twice");
-        let Reply::Open { effects } = s.handle_as(&mut sender(), Request::Open) else {
+        let Reply::Open { effects } = s.as_sender(&mut sender(), Request::Open) else {
             panic!()
         };
         assert_eq!(effects.len(), 1, "and the sender is offered it once");
@@ -2778,7 +3201,7 @@ mod tests {
             .with_branches(&mut b);
         s.handle(hello());
         assert_eq!(
-            s.handle_as(&mut sender(), Request::Open),
+            s.as_sender(&mut sender(), Request::Open),
             Reply::Open { effects: vec![] }
         );
         let Reply::Promote {
@@ -2792,7 +3215,7 @@ mod tests {
             panic!("c1 not promoted")
         };
         assert_eq!((child.as_str(), seal, adopted.len()), ("c1", c1_seal, 2));
-        let Reply::Open { effects } = s.handle_as(&mut sender(), Request::Open) else {
+        let Reply::Open { effects } = s.as_sender(&mut sender(), Request::Open) else {
             panic!()
         };
         assert_eq!(effects.iter().map(|e| e.op).collect::<Vec<_>>(), adopted);
@@ -2819,7 +3242,7 @@ mod tests {
         ] {
             assert!(is_error(&s.handle(req), ErrorCode::Closed));
         }
-        let Reply::Open { effects: after } = s.handle_as(&mut sender(), Request::Open) else {
+        let Reply::Open { effects: after } = s.as_sender(&mut sender(), Request::Open) else {
             panic!()
         };
         let ops = |l: &[OpenEffect]| l.iter().map(|e| e.op).collect::<Vec<_>>();
@@ -2936,11 +3359,11 @@ mod tests {
         };
         assert_eq!(adopted.len(), 2);
         assert_eq!(
-            s.handle_as(&mut sender(), Request::Open),
+            s.as_sender(&mut sender(), Request::Open),
             Reply::Open { effects: vec![] }
         );
         up.set(true);
-        let Reply::Open { effects } = s.handle_as(&mut sender(), Request::Open) else {
+        let Reply::Open { effects } = s.as_sender(&mut sender(), Request::Open) else {
             panic!()
         };
         assert_eq!(effects.iter().map(|e| e.op).collect::<Vec<_>>(), adopted);
@@ -2975,12 +3398,12 @@ mod tests {
             s.handle(hello());
             s.handle(declare(1, "mail", b"send bob"));
             assert_eq!(
-                unknown(s.handle_as(&mut sender(), Request::Open)),
+                unknown(s.as_sender(&mut sender(), Request::Open)),
                 [(1, false)]
             );
             // The sender polls again, or crashed and a new one reads.
             assert_eq!(
-                unknown(s.handle_as(&mut sender(), Request::Open)),
+                unknown(s.as_sender(&mut sender(), Request::Open)),
                 [(1, true)]
             );
         }
@@ -2991,17 +3414,66 @@ mod tests {
         s.handle(hello());
         s.handle(declare(2, "mail", b"send eve"));
         assert_eq!(
-            unknown(s.handle_as(&mut sender(), Request::Open)),
+            unknown(s.as_sender(&mut sender(), Request::Open)),
             [(1, true), (2, false)],
             "the old op is marked, the new one is not"
         );
     }
 
-    /// Review finding 4 (C5): both sockets are served at once.  The agent
-    /// and a sender are connected together; the agent declares, the sender
-    /// lists and reports, the agent reads the result — all while both
-    /// connections stay open.  Once the agent is gone and `stop` says so,
-    /// the sender's connection is closed and serving returns.
+    // ── the sender's socket (step 5 of the Warden as a service) ──────
+
+    /// A request a [`SenderService`] handed to its owner, and where the
+    /// reply goes.
+    type Handed = (SenderRequest, std::sync::mpsc::Sender<Reply>);
+
+    /// A sender's service at `path` whose owner is whoever drains the
+    /// returned channel; what it reports is written to `events`.
+    fn service(
+        path: &Path,
+        idle: Duration,
+        events: &std::sync::Arc<Mutex<Vec<String>>>,
+    ) -> (SenderService, std::sync::mpsc::Receiver<Handed>) {
+        let (tx, rx) = std::sync::mpsc::channel::<Handed>();
+        let events = events.clone();
+        let svc = SenderService::start_with(
+            path,
+            Box::new(move |req| {
+                let (rtx, rrx) = std::sync::mpsc::channel();
+                tx.send((req, rtx)).ok()?;
+                rrx.recv().ok()
+            }),
+            Box::new(move |e| events.lock().unwrap().push(format!("{e:?}"))),
+            idle,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        (svc, rx)
+    }
+
+    /// The run's side of an owner: the sender's requests answered between
+    /// the agent's, as the daemon's tick does.
+    struct OwnerTick(std::sync::mpsc::Receiver<Handed>);
+
+    impl<L: Layers> Tick<L> for OwnerTick {
+        fn tick(&mut self, vessel: &mut Vessel<L>, mut effects: Option<&mut Effects>) {
+            while let Ok((req, reply)) = self.0.try_recv() {
+                let _ = reply.send(answer_sender(vessel, effects.as_deref_mut(), req));
+            }
+        }
+    }
+
+    fn ask(c: &mut UnixStream, r: Request) -> Reply {
+        send_request(c, &r).unwrap();
+        recv_reply(c).unwrap().unwrap()
+    }
+
+    /// Review finding 4 (C5), under step 5: the agent and a sender are
+    /// connected together.  The agent declares, the sender lists and
+    /// reports, the agent reads the result, while both connections stay
+    /// open: the sender's requests are answered between the agent's.
+    /// When the agent is gone the run's serve returns and the sender's
+    /// connection stays: its next request is answered by the owner with
+    /// no agent (here: this thread).  The owner's close ends it.
     #[test]
     fn the_agent_and_a_sender_are_served_together() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -3016,17 +3488,23 @@ mod tests {
         .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let agent = FieldSocket::bind(dir.path().join("agent.sock")).unwrap();
-        let sender = FieldSocket::bind(dir.path().join("sender.sock")).unwrap();
-        let done = AtomicBool::new(false);
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (svc, rx) = service(
+            &dir.path().join("sender.sock"),
+            Duration::from_secs(30),
+            &events,
+        );
+        let (done, run_over, idle_asked, closed) = (
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        );
         let mut ends = Vec::new();
         std::thread::scope(|scope| {
-            let (a, snd) = (agent.path().to_path_buf(), sender.path().to_path_buf());
-            let done = &done;
+            let (a, snd) = (agent.path().to_path_buf(), svc.path().to_path_buf());
+            let (done, run_over, idle_asked, closed) = (&done, &run_over, &idle_asked, &closed);
             scope.spawn(move || {
-                let ask = |c: &mut UnixStream, r: Request| {
-                    send_request(c, &r).unwrap();
-                    recv_reply(c).unwrap().unwrap()
-                };
                 let mut ag = UnixStream::connect(&a).unwrap();
                 let mut se = UnixStream::connect(&snd).unwrap();
                 assert!(matches!(ask(&mut ag, hello()), Reply::Hello { .. }));
@@ -3068,144 +3546,341 @@ mod tests {
                     &ask(&mut ag, Request::Open),
                     ErrorCode::NotOnThisSocket
                 ));
+                // A second action, released and not yet reported.
+                assert!(matches!(
+                    ask(&mut ag, declare(2, "mail", b"send eve")),
+                    Reply::Effect {
+                        result: EffectResult::Released { op: 2 },
+                        ..
+                    }
+                ));
                 drop(ag);
                 done.store(true, Ordering::SeqCst);
-                // The Warden closes the sender's connection.
-                assert!(recv_reply(&mut se).unwrap().is_none());
-            });
-            let mut session = Session::new(&mut v, Verdict::Clean)
-                .unwrap()
-                .with_effects(&mut fx);
-            serve_vessel(
-                &mut session,
-                &agent,
-                &sender,
-                &|| done.load(Ordering::SeqCst),
-                &|| false,
-                Duration::from_millis(5),
-                &mut |e| {
-                    if let ServeEvent::Ended(c) = e {
-                        ends.push(c.socket)
-                    }
-                },
-            )
-            .unwrap();
-        });
-        ends.sort_by_key(|s| *s == Socket::Sender);
-        assert_eq!(ends, [Socket::Agent, Socket::Sender]);
-    }
-
-    /// Design §1f: the agent goes with a released action unanswered.
-    /// With `linger`, the sender's socket stays served (said once, as
-    /// `Waiting`): a sender that connects only then lists the action and
-    /// reports it, and serving returns once it has; the agent's socket
-    /// takes no one meanwhile.  Without `linger` the serve ends with the
-    /// agent, as before, and the action stays unanswered.
-    #[test]
-    fn a_sender_can_still_answer_after_the_agent_is_gone() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        for linger in [true, false] {
-            let e = env();
-            let (mut v, _) = e.host.ensure(ns(1), b"u").unwrap();
-            v.seal_birth().unwrap();
-            let (mut fx, _) = Effects::open(
-                Mode::Dispatch,
-                Box::new(crate::effects::AlwaysPublish),
-                &mut v,
-            )
-            .unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let agent = FieldSocket::bind(dir.path().join("agent.sock")).unwrap();
-            let sender = FieldSocket::bind(dir.path().join("sender.sock")).unwrap();
-            let done = AtomicBool::new(false);
-            let mut waited = Vec::new();
-            std::thread::scope(|scope| {
-                let (a, snd) = (agent.path().to_path_buf(), sender.path().to_path_buf());
-                let done = &done;
-                scope.spawn(move || {
-                    let ask = |c: &mut UnixStream, r: Request| {
-                        send_request(c, &r).unwrap();
-                        recv_reply(c).unwrap().unwrap()
-                    };
-                    let mut ag = UnixStream::connect(&a).unwrap();
-                    assert!(matches!(ask(&mut ag, hello()), Reply::Hello { .. }));
-                    assert!(matches!(
-                        ask(&mut ag, declare(1, "fetch", b"https://example.org/")),
-                        Reply::Effect {
-                            result: EffectResult::Released { op: 1 },
-                            ..
-                        }
-                    ));
-                    // The agent dies before any sender came.
-                    drop(ag);
-                    done.store(true, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(150));
-                    if !linger {
-                        return;
-                    }
-                    // A late agent connection is not taken ...
-                    let mut late = UnixStream::connect(&a).unwrap();
-                    send_request(&mut late, &hello()).unwrap();
-                    late.set_read_timeout(Some(Duration::from_millis(100)))
-                        .unwrap();
-                    assert!(
-                        recv_reply(&mut late).is_err(),
-                        "nobody answers the agent's socket"
-                    );
-                    // ... the sender is, and its report ends the wait.
-                    let mut se = UnixStream::connect(&snd).unwrap();
-                    assert!(matches!(ask(&mut se, hello()), Reply::Hello { .. }));
-                    let Reply::Open { effects } = ask(&mut se, Request::Open) else {
-                        panic!()
-                    };
-                    assert_eq!(effects.len(), 1);
-                    assert!(matches!(
-                        ask(
-                            &mut se,
-                            Request::Outcome {
-                                op: 1,
-                                result: Outcome::NotApplied {
-                                    reason: "timed out".into()
-                                }
+                // The agent is gone and its run is over; the same
+                // connection goes on.
+                while !run_over.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let Reply::Open { effects } = ask(&mut se, Request::Open) else {
+                    panic!()
+                };
+                assert_eq!(effects.len(), 1);
+                assert_eq!(effects[0].op, 2);
+                assert!(matches!(
+                    ask(
+                        &mut se,
+                        Request::Outcome {
+                            op: 2,
+                            result: Outcome::NotApplied {
+                                reason: "timed out".into()
                             }
-                        ),
-                        Reply::Outcome { refused: None, .. }
-                    ));
-                    assert!(recv_reply(&mut se).unwrap().is_none(), "then it is closed");
-                });
+                        }
+                    ),
+                    Reply::Outcome { refused: None, .. }
+                ));
+                idle_asked.store(true, Ordering::SeqCst);
+                // The owner closes the Vessel: the connection ends.
+                assert!(matches!(recv_reply(&mut se), Ok(None) | Err(_)));
+                assert!(closed.load(Ordering::SeqCst), "not before the close");
+            });
+            let mut tick = OwnerTick(rx);
+            {
                 let mut session = Session::new(&mut v, Verdict::Clean)
                     .unwrap()
-                    .with_effects(&mut fx);
+                    .with_effects(&mut fx)
+                    .with_tick(&mut tick);
                 serve_vessel(
                     &mut session,
                     &agent,
-                    &sender,
                     &|| done.load(Ordering::SeqCst),
-                    &|| linger,
                     Duration::from_millis(5),
                     &mut |e| {
-                        if let ServeEvent::Waiting { unanswered } = e {
-                            waited.push(unanswered)
+                        if let ServeEvent::Ended(c) = e {
+                            ends.push(c.socket)
                         }
                     },
                 )
                 .unwrap();
-            });
-            if linger {
-                assert_eq!(waited, [1], "said once");
-                assert_eq!(fx.unanswered(), 0);
-            } else {
-                assert!(waited.is_empty());
-                assert_eq!(fx.unanswered(), 1, "ended with its agent, unanswered");
             }
+            assert_eq!(ends, [Socket::Agent], "the run ends with its agent");
+            assert_eq!(fx.unanswered(), 1, "an action still waits");
+            run_over.store(true, Ordering::SeqCst);
+            // No agent: the owner answers as it is asked.
+            while !idle_asked.load(Ordering::SeqCst) {
+                if let Ok((req, reply)) = tick.0.recv_timeout(Duration::from_millis(5)) {
+                    let _ = reply.send(answer_sender(&mut v, Some(&mut fx), req));
+                }
+            }
+            assert_eq!(fx.unanswered(), 0);
+            closed.store(true, Ordering::SeqCst);
+            svc.close();
+        });
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "a close is not reported connection by connection: {events:?}"
+        );
+        assert!(!dir.path().join("sender.sock").exists());
+    }
+
+    /// What a sender's connection answers by itself never reaches the
+    /// owner: a request before `Hello`, a `Hello` of another version, a
+    /// second `Hello`, an agent's request, a malformed body.  A `Hello`
+    /// the owner refused (a fenced Warden) is no greeting: the next
+    /// request must be a `Hello` again; the refusal is reported.
+    #[test]
+    fn a_senders_connection_answers_what_needs_no_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (svc, rx) = service(&dir.path().join("s.sock"), Duration::from_secs(30), &events);
+        let owner = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut first = true;
+            while let Ok((req, reply)) = rx.recv() {
+                seen.push(req.clone());
+                let r = match req {
+                    SenderRequest::Hello if std::mem::take(&mut first) => {
+                        error(ErrorCode::Fenced, "another Warden holds it now".into())
+                    }
+                    SenderRequest::Hello => Reply::Hello {
+                        version: VERSION,
+                        last_sealed_turn: Some(7),
+                    },
+                    _ => Reply::Open {
+                        effects: Vec::new(),
+                    },
+                };
+                let _ = reply.send(r);
+            }
+            seen
+        });
+        let mut c = UnixStream::connect(svc.path()).unwrap();
+        assert!(is_error(&ask(&mut c, Request::Open), ErrorCode::BadHello));
+        assert!(is_error(
+            &ask(
+                &mut c,
+                Request::Hello {
+                    version: VERSION + 1
+                }
+            ),
+            ErrorCode::BadHello
+        ));
+        assert!(is_error(&ask(&mut c, hello()), ErrorCode::Fenced));
+        assert!(
+            is_error(&ask(&mut c, Request::Open), ErrorCode::BadHello),
+            "a refused Hello is no greeting"
+        );
+        assert_eq!(
+            ask(&mut c, hello()),
+            Reply::Hello {
+                version: VERSION,
+                last_sealed_turn: Some(7)
+            }
+        );
+        assert!(is_error(&ask(&mut c, hello()), ErrorCode::BadHello));
+        assert!(is_error(
+            &ask(&mut c, Request::Result { op: 1 }),
+            ErrorCode::NotOnThisSocket
+        ));
+        write_frame(&mut c, &[0xff, 0xff]).unwrap();
+        assert!(is_error(
+            &recv_reply(&mut c).unwrap().unwrap(),
+            ErrorCode::Malformed
+        ));
+        assert!(matches!(ask(&mut c, Request::Open), Reply::Open { .. }));
+        drop(c);
+        svc.close();
+        assert_eq!(
+            owner.join().unwrap(),
+            [
+                SenderRequest::Hello,
+                SenderRequest::Hello,
+                SenderRequest::Open
+            ]
+        );
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e.starts_with("Fenced")).count(),
+            1,
+            "{events:?}"
+        );
+        assert!(events[0].contains("request: \"Hello\""), "{events:?}");
+    }
+
+    /// S5-c (c1): a sender's connection that sends nothing for the idle
+    /// time is closed by the Warden and reported as `Idle`; one that keeps
+    /// asking is not; the socket stays, and a new connection is taken at
+    /// once.
+    #[test]
+    fn an_idle_senders_connection_is_closed_and_the_socket_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let idle = Duration::from_millis(300);
+        let (svc, rx) = service(&dir.path().join("s.sock"), idle, &events);
+        let owner = std::thread::spawn(move || {
+            while let Ok((_, reply)) = rx.recv() {
+                let _ = reply.send(Reply::Hello {
+                    version: VERSION,
+                    last_sealed_turn: None,
+                });
+            }
+        });
+        let mut quiet = UnixStream::connect(svc.path()).unwrap();
+        let mut busy = UnixStream::connect(svc.path()).unwrap();
+        assert!(matches!(ask(&mut quiet, hello()), Reply::Hello { .. }));
+        let t = Instant::now();
+        // `busy` asks every 100 ms for three idle times.
+        for _ in 0..9 {
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                is_error(
+                    &ask(&mut busy, Request::Result { op: 1 }),
+                    ErrorCode::BadHello
+                ),
+                "a connection in use stays"
+            );
+        }
+        quiet
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(
+            matches!(recv_reply(&mut quiet), Ok(None)),
+            "the idle one was closed"
+        );
+        assert!(t.elapsed() >= idle);
+        assert_eq!(svc.connections(), 1);
+        let mut again = UnixStream::connect(svc.path()).unwrap();
+        assert!(matches!(ask(&mut again, hello()), Reply::Hello { .. }));
+        drop((busy, again));
+        svc.close();
+        owner.join().unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events.iter().filter(|e| e.contains("Idle")).count(),
+            1,
+            "{events:?}"
+        );
+    }
+
+    /// The sender's socket takes at most MAX_CONNECTIONS_PER_SOCKET at
+    /// once, for its whole life: one more is closed at once and reported
+    /// (at the 1st, 2nd, 4th … refusal); when one ends, the next is taken.
+    #[test]
+    fn the_senders_socket_bounds_its_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (svc, rx) = service(&dir.path().join("s.sock"), Duration::from_secs(30), &events);
+        let owner = std::thread::spawn(move || {
+            while let Ok((_, reply)) = rx.recv() {
+                let _ = reply.send(Reply::Hello {
+                    version: VERSION,
+                    last_sealed_turn: None,
+                });
+            }
+        });
+        let wait = Some(Duration::from_secs(5));
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_SOCKET {
+            let mut c = UnixStream::connect(svc.path()).unwrap();
+            c.set_read_timeout(wait).unwrap();
+            assert!(matches!(ask(&mut c, hello()), Reply::Hello { .. }));
+            held.push(c);
+        }
+        for _ in 0..3 {
+            let mut extra = UnixStream::connect(svc.path()).unwrap();
+            extra.set_read_timeout(wait).unwrap();
+            let _ = send_request(&mut extra, &hello());
+            assert!(
+                matches!(recv_reply(&mut extra), Ok(None) | Err(_)),
+                "one beyond the cap is closed unanswered"
+            );
+        }
+        assert_eq!(svc.connections(), MAX_CONNECTIONS_PER_SOCKET);
+        // One ends: there is room for one more.
+        drop(held.pop());
+        let t = Instant::now();
+        while svc.connections() == MAX_CONNECTIONS_PER_SOCKET {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut c = UnixStream::connect(svc.path()).unwrap();
+        c.set_read_timeout(wait).unwrap();
+        assert!(matches!(ask(&mut c, hello()), Reply::Hello { .. }));
+        drop((held, c));
+        svc.close();
+        owner.join().unwrap();
+        let events = events.lock().unwrap();
+        let refused: Vec<&String> = events.iter().filter(|e| e.starts_with("Refused")).collect();
+        assert_eq!(refused.len(), 2, "{events:?}");
+        assert!(refused[0].contains("socket: Sender"), "{events:?}");
+        assert!(refused[1].contains("refused: 2"), "{events:?}");
+    }
+
+    /// The owner's close while a request is with it: the close returns
+    /// (it does not wait for that connection), every connection is cut,
+    /// the socket's file is gone, and a request whose owner is gone ends
+    /// its connection.  A new service binds the same path.
+    #[test]
+    fn a_close_does_not_wait_for_a_request_with_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.sock");
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (svc, rx) = service(&path, Duration::from_secs(30), &events);
+        let mut asking = UnixStream::connect(svc.path()).unwrap();
+        let mut reading = UnixStream::connect(svc.path()).unwrap();
+        send_request(&mut asking, &hello()).unwrap();
+        // The request is with the owner, which does not answer.
+        let (_req, reply) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let t = Instant::now();
+        svc.close();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(!path.exists());
+        reading
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(matches!(recv_reply(&mut reading), Ok(None) | Err(_)));
+        assert!(UnixStream::connect(&path).is_err());
+        // The owner is gone: the asking connection's thread ends.
+        drop((reply, rx));
+        asking
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(matches!(recv_reply(&mut asking), Ok(None) | Err(_)));
+        let (again, _rx) = service(&path, Duration::from_secs(30), &events);
+        assert!(UnixStream::connect(again.path()).is_ok());
+    }
+
+    /// The owner answers a report and closes its Vessel at once (nothing
+    /// waits any more, and no source lists it): the sender still gets
+    /// that answer, and then its connection ends.
+    #[test]
+    fn a_reply_on_its_way_arrives_though_the_owner_closes() {
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let (svc, rx) = service(&dir.path().join("s.sock"), Duration::from_secs(30), &events);
+            let mut c = UnixStream::connect(svc.path()).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            send_request(&mut c, &hello()).unwrap();
+            let (_, reply) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            reply
+                .send(Reply::Hello {
+                    version: VERSION,
+                    last_sealed_turn: Some(1),
+                })
+                .unwrap();
+            svc.close();
+            assert!(matches!(recv_reply(&mut c), Ok(Some(Reply::Hello { .. }))));
+            assert!(matches!(recv_reply(&mut c), Ok(None) | Err(_)));
         }
     }
 
-    /// Design §1f: with `linger`, a wait ends when `linger` says no (the
-    /// Warden is stopping), though the action is still unanswered.
+    /// `answer_sender` on a Vessel with no agent: `Hello` says the last
+    /// sealed turn (the birth Seal is none), `Open` lists what waits and
+    /// marks what was listed before, `Outcome` settles one and refuses by
+    /// name an op that is not released; without an engine nothing is
+    /// listed and a report is refused.
     #[test]
-    fn a_wait_for_the_sender_ends_when_told() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    fn the_owner_answers_a_sender_with_no_agent() {
         let e = env();
         let (mut v, _) = e.host.ensure(ns(1), b"u").unwrap();
         v.seal_birth().unwrap();
@@ -3215,42 +3890,138 @@ mod tests {
             &mut v,
         )
         .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let agent = FieldSocket::bind(dir.path().join("agent.sock")).unwrap();
-        let sender = FieldSocket::bind(dir.path().join("sender.sock")).unwrap();
-        let stopping = AtomicBool::new(false);
-        let t = Instant::now();
-        std::thread::scope(|scope| {
-            let stopping = &stopping;
-            scope.spawn(move || {
-                std::thread::sleep(Duration::from_millis(200));
-                stopping.store(true, Ordering::SeqCst);
-            });
-            let mut session = Session::new(&mut v, Verdict::Clean)
+        assert_eq!(
+            answer_sender(&mut v, Some(&mut fx), SenderRequest::Hello),
+            Reply::Hello {
+                version: VERSION,
+                last_sealed_turn: None
+            }
+        );
+        {
+            let mut s = Session::new(&mut v, Verdict::Clean)
                 .unwrap()
                 .with_effects(&mut fx);
-            assert!(matches!(session.handle(hello()), Reply::Hello { .. }));
+            s.handle(hello());
+            s.handle(declare(1, "mail", b"send bob"));
             assert!(matches!(
-                session.handle(declare(1, "fetch", b"x")),
-                Reply::Effect {
-                    result: EffectResult::Released { op: 1 },
+                s.handle(Request::TurnEnd {
+                    turn: 3,
+                    quiescent: true
+                }),
+                Reply::TurnEnd {
+                    sealed: Some(_),
                     ..
                 }
             ));
-            serve_vessel(
-                &mut session,
-                &agent,
-                &sender,
-                &|| true,
-                &|| !stopping.load(Ordering::SeqCst),
-                Duration::from_millis(5),
-                &mut |_| {},
-            )
-            .unwrap();
-        });
-        assert!(t.elapsed() >= Duration::from_millis(200), "it waited");
-        assert!(t.elapsed() < Duration::from_secs(5));
-        assert_eq!(fx.unanswered(), 1);
+        }
+        assert_eq!(
+            answer_sender(&mut v, Some(&mut fx), SenderRequest::Hello),
+            Reply::Hello {
+                version: VERSION,
+                last_sealed_turn: Some(3)
+            }
+        );
+        let listed = |r: Reply| match r {
+            Reply::Open { effects } => effects
+                .into_iter()
+                .map(|e| (e.op, e.unknown))
+                .collect::<Vec<_>>(),
+            r => panic!("{r:?}"),
+        };
+        assert_eq!(
+            listed(answer_sender(&mut v, Some(&mut fx), SenderRequest::Open)),
+            [(1, false)]
+        );
+        assert_eq!(
+            listed(answer_sender(&mut v, Some(&mut fx), SenderRequest::Open)),
+            [(1, true)],
+            "listed before"
+        );
+        let report = |op| SenderRequest::Outcome {
+            op,
+            result: Outcome::Applied {
+                receipt: b"r".to_vec(),
+            },
+        };
+        assert!(matches!(
+            answer_sender(&mut v, Some(&mut fx), report(9)),
+            Reply::Outcome { op: 9, refused: Some(why) } if why.contains("op 9 is not a released")
+        ));
+        assert_eq!(
+            answer_sender(&mut v, Some(&mut fx), report(1)),
+            Reply::Outcome {
+                op: 1,
+                refused: None
+            }
+        );
+        assert_eq!(fx.unanswered(), 0);
+        assert!(listed(answer_sender(&mut v, Some(&mut fx), SenderRequest::Open)).is_empty());
+        // No engine.
+        assert!(listed(answer_sender(&mut v, None, SenderRequest::Open)).is_empty());
+        assert!(matches!(
+            answer_sender(&mut v, None, report(1)),
+            Reply::Outcome { refused: Some(why), .. } if why == "no effect engine"
+        ));
+    }
+
+    /// Found 2026-12-02: work between the agent's requests that records
+    /// an effect (a reviewer's decision, a sender's report) moves the
+    /// ledger position the next Seal records.  Before, the Seal after it
+    /// recorded the position of the agent's own last effect request.
+    #[test]
+    fn a_seal_records_the_ledger_after_work_between_requests() {
+        struct Report(bool);
+        impl<L: Layers> Tick<L> for Report {
+            fn tick(&mut self, vessel: &mut Vessel<L>, effects: Option<&mut Effects>) {
+                if std::mem::take(&mut self.0) {
+                    let r = answer_sender(
+                        vessel,
+                        effects,
+                        SenderRequest::Outcome {
+                            op: 1,
+                            result: Outcome::Applied {
+                                receipt: b"r".to_vec(),
+                            },
+                        },
+                    );
+                    assert!(matches!(r, Reply::Outcome { refused: None, .. }), "{r:?}");
+                }
+            }
+        }
+        let e = env();
+        let (mut v, _) = e.host.ensure(ns(1), b"u").unwrap();
+        v.seal_birth().unwrap();
+        let (mut fx, _) = Effects::open(
+            Mode::Dispatch,
+            Box::new(crate::effects::AlwaysPublish),
+            &mut v,
+        )
+        .unwrap();
+        let mut report = Report(true);
+        let mut s = Session::new(&mut v, Verdict::Clean)
+            .unwrap()
+            .with_effects(&mut fx)
+            .with_tick(&mut report);
+        s.handle(hello());
+        s.handle(declare(1, "mail", b"send bob"));
+        let declared = s.ledger;
+        s.tick();
+        assert!(matches!(
+            s.handle(Request::TurnEnd {
+                turn: 1,
+                quiescent: true
+            }),
+            Reply::TurnEnd {
+                sealed: Some(_),
+                ..
+            }
+        ));
+        drop(s);
+        let frames = v.chronicle().frames().unwrap();
+        let summary = crate::summary::Summary::of(&frames).unwrap();
+        let sealed = summary.seal.unwrap().ledger_pos;
+        assert_eq!(sealed, summary.effect, "the report's record is covered");
+        assert!(sealed > declared);
     }
 
     /// E3-4 (the test VM 2026-10-29): a Warden whose Vessel another Warden
@@ -3269,7 +4040,6 @@ mod tests {
             .unwrap();
         let dir = tempfile::tempdir().unwrap();
         let agent = FieldSocket::bind(dir.path().join("agent.sock")).unwrap();
-        let sender = FieldSocket::bind(dir.path().join("sender.sock")).unwrap();
         let done = AtomicBool::new(false);
         let mut fenced = Vec::new();
         std::thread::scope(|scope| {
@@ -3299,9 +4069,7 @@ mod tests {
             serve_vessel(
                 &mut session,
                 &agent,
-                &sender,
                 &|| done.load(Ordering::SeqCst),
-                &|| false,
                 Duration::from_millis(5),
                 &mut |ev| {
                     if let ServeEvent::Fenced { request, message } = ev {
@@ -3334,19 +4102,55 @@ mod tests {
             send_request(&mut agent, &hello()).unwrap();
             agent
         });
-        let (req, taken) = recv_bounded(&mut warden, &budget, Duration::from_millis(100))
-            .unwrap()
-            .unwrap();
+        let Next::Frame(req, taken) =
+            recv_bounded(&mut warden, &budget, Duration::from_millis(100), None).unwrap()
+        else {
+            panic!("no frame")
+        };
         assert!(matches!(req, Ok(Request::Hello { .. })));
         assert!(used(&budget) > 0);
         drop(taken);
         assert_eq!(used(&budget), 0);
         drop(t.join().unwrap());
+        assert!(matches!(
+            recv_bounded(&mut warden, &budget, Duration::from_millis(100), None).unwrap(),
+            Next::Closed
+        ));
+    }
+
+    /// S5-c (c1): with an idle limit, a connection on which no frame
+    /// begins within it is `Idle`, not broken; a frame that begins within
+    /// it is read, and once begun it has the frame's time, also for its
+    /// length (a length that stalls halfway ends the connection).
+    #[test]
+    fn a_frame_must_begin_within_the_idle_limit() {
+        let budget = Budget::default();
+        let (mut sender, mut warden) = UnixStream::pair().unwrap();
+        let idle = Some(Duration::from_millis(150));
+        let t = Instant::now();
+        assert!(matches!(
+            recv_bounded(&mut warden, &budget, Duration::from_secs(5), idle).unwrap(),
+            Next::Idle
+        ));
+        assert!(t.elapsed() >= Duration::from_millis(150));
+        send_request(&mut sender, &hello()).unwrap();
+        assert!(matches!(
+            recv_bounded(&mut warden, &budget, Duration::from_secs(5), idle).unwrap(),
+            Next::Frame(Ok(Request::Hello { .. }), _)
+        ));
+        // Two of a length's four bytes, then nothing.
+        sender.write_all(&[0, 0]).unwrap();
+        let t = Instant::now();
+        let e = match recv_bounded(&mut warden, &budget, Duration::from_millis(200), idle) {
+            Err(e) => e,
+            Ok(_) => panic!("a stalled length was read"),
+        };
+        assert!(t.elapsed() >= Duration::from_millis(200));
         assert!(
-            recv_bounded(&mut warden, &budget, Duration::from_millis(100))
-                .unwrap()
-                .is_none()
+            matches!(&e, ProtocolError::Io(io) if io.kind() == io::ErrorKind::TimedOut),
+            "{e}"
         );
+        assert!(e.to_string().contains("2 of 4 bytes"), "{e}");
     }
 
     /// Audit 2026-11-16, S5: a frame that stops halfway closes its
@@ -3359,7 +4163,7 @@ mod tests {
         agent.write_all(&1_000u32.to_be_bytes()).unwrap();
         agent.write_all(&[0u8; 10]).unwrap();
         let t = Instant::now();
-        let e = match recv_bounded(&mut warden, &budget, Duration::from_millis(200)) {
+        let e = match recv_bounded(&mut warden, &budget, Duration::from_millis(200), None) {
             Err(e) => e,
             Ok(_) => panic!("a stalled frame was read"),
         };
@@ -3391,7 +4195,7 @@ mod tests {
                 agents.push(agent);
                 let budget = &budget;
                 threads.push(scope.spawn(move || {
-                    recv_bounded(&mut warden, budget, Duration::from_millis(500)).is_err()
+                    recv_bounded(&mut warden, budget, Duration::from_millis(500), None).is_err()
                 }));
             }
             // Wait until both have taken their share.
@@ -3403,7 +4207,7 @@ mod tests {
             let (mut agent, mut warden) = UnixStream::pair().unwrap();
             agent.write_all(&1u32.to_be_bytes()).unwrap();
             let t = Instant::now();
-            let e = match recv_bounded(&mut warden, &budget, Duration::from_millis(500)) {
+            let e = match recv_bounded(&mut warden, &budget, Duration::from_millis(500), None) {
                 Err(e) => e,
                 Ok(_) => panic!("a frame past the budget was taken"),
             };
@@ -3418,8 +4222,8 @@ mod tests {
         assert_eq!(used(&budget), 0);
         let (mut agent, mut warden) = UnixStream::pair().unwrap();
         send_request(&mut agent, &hello()).unwrap();
-        let got = recv_bounded(&mut warden, &budget, Duration::from_millis(500)).unwrap();
-        assert!(matches!(got, Some((Ok(Request::Hello { .. }), _))));
+        let got = recv_bounded(&mut warden, &budget, Duration::from_millis(500), None).unwrap();
+        assert!(matches!(got, Next::Frame(Ok(Request::Hello { .. }), _)));
     }
 
     #[test]
@@ -3430,7 +4234,6 @@ mod tests {
         v.seal_birth().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let agent = FieldSocket::bind(dir.path().join("agent.sock")).unwrap();
-        let sender = FieldSocket::bind(dir.path().join("sender.sock")).unwrap();
         let done = AtomicBool::new(false);
         let mut refusals = Vec::new();
         let mut ended = 0usize;
@@ -3469,9 +4272,7 @@ mod tests {
             serve_vessel(
                 &mut session,
                 &agent,
-                &sender,
                 &|| done.load(Ordering::SeqCst),
-                &|| false,
                 Duration::from_millis(5),
                 &mut |ev| match ev {
                     ServeEvent::Refused {
@@ -3480,7 +4281,7 @@ mod tests {
                         refused,
                     } => refusals.push((socket, open, refused)),
                     ServeEvent::Ended(_) => ended += 1,
-                    ServeEvent::Fenced { .. } | ServeEvent::Waiting { .. } => {}
+                    ServeEvent::Fenced { .. } => {}
                 },
             )
             .unwrap();
@@ -3545,13 +4346,13 @@ mod tests {
         }
         assert_eq!(s.vessel.tail(), tail, "nothing recorded");
         // The sender: Hello first, then only Open and Outcome.
-        let mut snd = Conn::new(Socket::Sender);
+        let mut snd = SenderConn::new();
         assert!(is_error(
-            &s.handle_as(&mut snd, Request::Open),
+            &s.as_sender(&mut snd, Request::Open),
             ErrorCode::BadHello
         ));
         assert!(matches!(
-            s.handle_as(&mut snd, hello()),
+            s.as_sender(&mut snd, hello()),
             Reply::Hello { .. }
         ));
         for req in [
@@ -3570,7 +4371,7 @@ mod tests {
         ] {
             assert!(
                 is_error(
-                    &s.handle_as(&mut snd, req.clone()),
+                    &s.as_sender(&mut snd, req.clone()),
                     ErrorCode::NotOnThisSocket
                 ),
                 "{req:?}"
@@ -3578,7 +4379,7 @@ mod tests {
         }
         assert_eq!(s.vessel.tail(), tail, "nothing recorded");
         assert!(matches!(
-            s.handle_as(&mut snd, Request::Open),
+            s.as_sender(&mut snd, Request::Open),
             Reply::Open { effects } if effects.len() == 1
         ));
     }
@@ -3610,12 +4411,12 @@ mod tests {
         };
         assert_eq!(result(&mut s, 1), OpState::Pending);
         // Asking marks nothing: the sender's first listing is fresh.
-        let Reply::Open { effects } = s.handle_as(&mut sender(), Request::Open) else {
+        let Reply::Open { effects } = s.as_sender(&mut sender(), Request::Open) else {
             panic!()
         };
         assert!(effects.iter().all(|e| !e.unknown));
         let mut snd = sender();
-        s.handle_as(
+        s.as_sender(
             &mut snd,
             Request::Outcome {
                 op: 1,
@@ -3624,7 +4425,7 @@ mod tests {
                 },
             },
         );
-        s.handle_as(
+        s.as_sender(
             &mut snd,
             Request::Outcome {
                 op: 2,
@@ -3843,7 +4644,7 @@ mod tests {
         assert!(reason.contains("sealed again"), "{reason}");
         assert_eq!(s.vessel.tail(), tail, "nothing recorded");
         assert_eq!(
-            s.handle_as(&mut sender(), Request::Open),
+            s.as_sender(&mut sender(), Request::Open),
             Reply::Open { effects: vec![] }
         );
     }
@@ -3901,7 +4702,7 @@ mod tests {
             );
             let mut conn = sender();
             assert!(is_error(
-                &s.handle_as(&mut conn, ask()),
+                &s.as_sender(&mut conn, ask()),
                 ErrorCode::NotOnThisSocket
             ));
         }
