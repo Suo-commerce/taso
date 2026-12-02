@@ -34,12 +34,28 @@
 # C  a Warden that is killed while a fork waits (§1f)
 #   14  P forks again; that fork asks, seals, is approved; the Warden
 #       is SIGKILLed before any sender came
-#   15  the next Warden runs the fork again for its sender only: no
-#       agent, the action listed as unknown
-#   16  its sender reports; the fork's run ends by itself
+#   15  the next Warden opens the fork for its sender at P's start: no
+#       agent, no run; the action listed as unknown
+#   16  its sender reports; nothing waits any more, and the Warden
+#       closes the fork (its sender socket is gone)
 #   17  P promotes it
 #   18  P's agent exits and the Warden ends by itself, exit 0: nothing
 #       is left waiting
+# D  the Warden is killed in the middle of a decision (three rounds)
+# E  a Vessel with no agent, and an agent started again (step 5 of the
+#    Warden as a service: an open Vessel keeps its ledger and its
+#    sender is served whether or not its agent runs)
+#   E1  S holds; x and y are held and sealed, x is approved, z is asked
+#       for in a turn that does not end
+#   E2  a sender lists x and reports nothing
+#   E3  S's agent fails; the Warden starts it again on the open Vessel:
+#       z is withdrawn, x is left as it is (not unknown)
+#   E4  the sender lists x again, marked as handed out before, and
+#       reports it unknown
+#   E5  S's agent exits; S is open with no agent
+#   E6  the reviewer resolves x and approves y there
+#   E7  a sender is offered y there and reports it
+#   E8  nothing is held or open; the Warden ends by itself, exit 0
 #
 # Touches, and nothing else: a work directory under /var/tmp (removed at
 # the end; KEEP=1 keeps it), /run/taso-review-<pid>-blk.sock,
@@ -260,6 +276,18 @@ wait_log() {
     return 1
 }
 
+# wait_file <path> [seconds]: it is there; wait_gone: it is not
+wait_file() {
+    local n=$(( ${2:-60} * 10 ))
+    for _ in $(seq "$n"); do [ -e "$1" ] && return 0; sleep 0.1; done
+    return 1
+}
+wait_gone() {
+    local n=$(( ${2:-60} * 10 ))
+    for _ in $(seq "$n"); do [ -e "$1" ] || return 0; sleep 0.1; done
+    return 1
+}
+
 # starts_of <subject>: how often this Warden has started it so far
 starts_of() { grep -cF "] $1: dataset " "$WLOG" 2>/dev/null || true; }
 # ds_of <subject> [n]: its dataset at its n-th start (1) under this
@@ -450,28 +478,29 @@ kill_runc
 echo "   the Warden is killed; no sender had come"
 
 start_warden 2
-if wait_log "] $P: its fork \"$F2\" still waits for its sender's answer to 1 released action(s) (op $OPF2): running it again for its sender only" 90; then
+if wait_log "] $P: its fork \"$F2\" still waits for its sender's answer to 1 released action(s) (op $OPF2): opened here for its sender" 90; then
     ok "15 the next Warden finds the waiting fork at P's start"
 else
     bad "15 the next Warden finds the waiting fork at P's start" "$(grep -F "] $P:" "$WLOG" | tail -5)"
 fi
-if wait_log "] $F2: here for its sender only: 1 released action(s) have no outcome yet" 90; then
-    ok "15 the fork is run for its sender only"
+F2ID=$(id_of "$F2DS")
+if wait_log "] $F2ID: opened here for its sender: a released action still waits for its outcome" 90 \
+    && wait_file "$(sender_sock "$F2DS")" 30; then
+    ok "15 the fork is opened for its sender, its socket served"
 else
-    bad "15 the fork is run for its sender only" "$(grep -F "] $F2:" "$WLOG" | tail -5)"
+    bad "15 the fork is opened for its sender, its socket served" "$(grep -F "] $F2ID:" "$WLOG" | tail -5)"
 fi
-wait_log "] $F2: its agent is gone and 1 released action(s)" 60 || true
 R=$($HAND sender --socket "$(sender_sock "$F2DS")" --receipt "page f2") || die "the second fork's sender failed"
 check "15 its sender is offered the action, as unknown" "$R" \
     "[(e['op'], e['request'], e['unknown']) for e in d['effects']] == [($OPF2, 'GET https://example.org/f2', True)]"
 check "16 its report is taken" "$R" 'd["outcomes"][0]["refused"] is None and d["outcomes"][0]["type"] == "Outcome"'
-if wait_log "] $F2: its sender's socket is closed: 0 released action(s) still without an outcome" 60; then
-    ok "16 the fork's run ends by itself"
+if wait_gone "$(sender_sock "$F2DS")" 60; then
+    ok "16 nothing waits: the Warden closes the fork, its sender socket is gone"
 else
-    bad "16 the fork's run ends by itself" "$(grep -F "] $F2:" "$WLOG" | tail -5)"
+    bad "16 nothing waits: the Warden closes the fork, its sender socket is gone" "$(grep -F "] $F2ID:" "$WLOG" | tail -5)"
 fi
-if grep -F "] $F2: agent exited" "$WLOG" >/dev/null; then
-    bad "16 no agent was run for it" "$(grep -F "] $F2: agent exited" "$WLOG")"
+if grep -F -e "] $F2: agent exited" -e "] $F2: dataset " "$WLOG" >/dev/null; then
+    bad "16 no agent was run for it" "$(grep -F -e "] $F2: agent exited" -e "] $F2: dataset " "$WLOG")"
 else
     ok "16 no agent was run for it"
 fi
@@ -558,6 +587,90 @@ round() {   # round <n> <hold> <approve|deny>
 round 1 effect.approved approve
 round 2 ledger.shipped approve
 round 3 effect.denied deny
+
+# ── E: a Vessel with no agent, and an agent started again ─────────────
+# Step 5 of the Warden as a service.  S holds, and its agent is started
+# again when it fails; K only keeps the Warden running while S has no
+# agent (until the Warden is a service that does not end by itself).
+echo "== E: a Vessel with no agent, and an agent started again"
+S="rs-$RUN"
+K="rk-keep-$RUN"
+CFG=$WORK/warden-e.json
+write_config "$CFG" "[{\"namespace\": \"$NS\", \"subject\": \"$S\", \"uid_slot\": 8, \"effects\": \"hold\", \"restart\": \"on-failure\"}, {\"namespace\": \"$NS\", \"subject\": \"$K\", \"uid_slot\": 9}]"
+start_warden e
+SDS=$(ds_of "$S") || die "S never started"
+SN=$(hello "$SDS") || die "S's agent never said hello"
+KDS=$(ds_of "$K") || die "K never started"
+KN=$(hello "$KDS") || die "K's agent never said hello"
+R=$(tell "$SDS" "$SN" '{"do":"effect","call":1,"request":"GET https://example.org/x"}')
+OPX=$(j "$R" 'd["op"]')
+R=$(tell "$SDS" "$SN" '{"do":"effect","call":2,"request":"GET https://example.org/y"}')
+OPY=$(j "$R" 'd["op"]')
+R=$(tell "$SDS" "$SN" '{"do":"turn_end"}')
+check "E1 x and y are held and sealed" "$R" 'd["sealed"] is not None'
+R=$(ctl approve "$S" "$OPX")
+check "E1 x is approved" "$R" 'd.get("approved") is True'
+R=$(tell "$SDS" "$SN" '{"do":"effect","call":3,"request":"GET https://example.org/z"}')
+check "E1 z is held, its turn not ended" "$R" 'd["result"] == "Held"'
+OPZ=$(j "$R" 'd["op"]')
+
+R=$($HAND sender --socket "$(sender_sock "$SDS")" --receipt "-" --report none) || die "S's sender failed"
+check "E2 a sender lists x and reports nothing" "$R" \
+    "[(e['op'], e['unknown']) for e in d['effects']] == [($OPX, False)] and d['outcomes'] == []"
+
+STARTS=$(starts_of "$S")
+tell "$SDS" "$SN" '{"do":"exit","code":1}' >/dev/null
+SDS=$(ds_of "$S" $((STARTS + 1))) || die "S's agent was not started again"
+SN=$(hello "$SDS") || die "S's agent never said hello again"
+if grep -qF "] $S: open here already: recovered again for its agent's start, on the same epoch" "$WLOG"; then
+    ok "E3 the agent is started again on the open Vessel"
+else
+    bad "E3 the agent is started again on the open Vessel" "$(grep -F "] $S:" "$WLOG" | tail -5)"
+fi
+if grep -qF "] $S: effects (Hold): its ledger stayed open; 1 held action(s) of the turn that did not end withdrawn (op $OPZ); 1 released action(s) wait for their outcome, as before" "$WLOG"; then
+    ok "E3 the Warden says what the start did to the ledger"
+else
+    bad "E3 the Warden says what the start did to the ledger" "$(grep -F "] $S: effects" "$WLOG" | tail -3)"
+fi
+R=$(tell "$SDS" "$SN" "{\"do\":\"result\",\"op\":$OPZ}")
+check "E3 z is withdrawn with its turn" "$R" 'd["state"] == "NotApplied"'
+R=$(tell "$SDS" "$SN" "{\"do\":\"result\",\"op\":$OPX}")
+check "E3 x is on its way as before, not unknown" "$R" 'd["state"] == "Pending"'
+
+R=$($HAND sender --socket "$(sender_sock "$SDS")" --receipt "-" --report unknown) || die "S's sender failed"
+check "E4 the sender lists x again, marked as handed out before" "$R" \
+    "[(e['op'], e['unknown']) for e in d['effects']] == [($OPX, True)]"
+check "E4 its report of unknown is taken" "$R" 'd["outcomes"][0]["refused"] is None'
+R=$(tell "$SDS" "$SN" "{\"do\":\"result\",\"op\":$OPX}")
+check "E4 the agent reads unknown" "$R" 'd["state"] == "Unknown"'
+
+tell "$SDS" "$SN" '{"do":"exit","code":0}' >/dev/null
+if wait_log "] $S: agent exited ok" 60; then
+    ok "E5 S's agent is gone; K's still runs"
+else
+    bad "E5 S's agent is gone; K's still runs" "$(grep -F "] $S:" "$WLOG" | tail -5)"
+fi
+sleep 1   # the run's end, after its line
+# x first: while its outcome is unknown nothing more is released.
+R=$(ctl resolve "$S" "$OPX" applied the provider shows it)
+check "E6 x is resolved on a Vessel with no agent" "$R" 'd.get("resolved") == "applied"'
+R=$(ctl approve "$S" "$OPY")
+check "E6 y is approved there" "$R" 'd.get("approved") is True and d["before"] is False'
+R=$($HAND sender --socket "$(sender_sock "$SDS")" --receipt "page y") || die "S's sender failed with no agent"
+check "E7 a sender is offered y there, and only y" "$R" \
+    "[(e['op'], e['request'], e['unknown']) for e in d['effects']] == [($OPY, 'GET https://example.org/y', False)]"
+check "E7 its report is taken" "$R" 'd["outcomes"][0]["refused"] is None and d["outcomes"][0]["type"] == "Outcome"'
+R=$($HAND sender --socket "$(sender_sock "$SDS")" --receipt "again") || die "S's sender failed with no agent"
+check "E8 nothing is offered any more" "$R" 'd["effects"] == []'
+L=$(ctl proposals "$S")
+check "E8 nothing is held" "$L" 'L[-1]["held"] == 0'
+if grep -qF "is not running on this node" "$WLOG"; then
+    bad "E8 no request was refused for want of an agent" "$(grep -F "is not running on this node" "$WLOG" | tail -3)"
+else
+    ok "E8 no request was refused for want of an agent"
+fi
+tell "$KDS" "$KN" '{"do":"exit","code":0}' >/dev/null
+warden_ends "E8 the Warden ends by itself, exit 0"
 
 echo "results in $OUT"
 if [ "$FAILS" = 0 ]; then
