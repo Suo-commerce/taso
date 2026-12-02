@@ -364,6 +364,24 @@ impl Effects {
         Ok((fx, r))
     }
 
+    /// A later start of this Vessel's agent, on an engine that stayed
+    /// open (S5-a (a), 2026-12-02; [`Ledger::agent_start`]): the held
+    /// proposals of the turn that did not end are withdrawn, and `mode` is
+    /// what the Vessel's entry says now, as a new opening would have read
+    /// it.  Nothing else changes: released actions keep their state, what
+    /// was listed for the sender stays listed, and what it was handed
+    /// stays handed, so a second listing still says it may have been acted
+    /// on.  Called when the Vessel's files are back at its last Seal,
+    /// before the agent runs.  Returns the ops withdrawn.
+    pub fn agent_start<L: Layers>(
+        &mut self,
+        mode: Mode,
+        vessel: &mut Vessel<L>,
+    ) -> Result<Vec<OpId>, VesselError> {
+        self.mode = mode;
+        self.ledger.agent_start(vessel)
+    }
+
     /// Ship the ledger if any released op is unlisted, and list them.
     /// `Ok(false)`: nothing was unlisted.
     pub fn ship_unlisted<L: Layers>(&mut self, vessel: &Vessel<L>) -> Result<bool, PublishError> {
@@ -1224,6 +1242,62 @@ mod tests {
             fx.ask(&mut v, &pay("pay 2")).unwrap(),
             Asked::Released { op: OpId::new(2) }
         );
+    }
+
+    /// S5-a (a): the agent of an open Vessel is started again while its
+    /// sender works on a released action.  The action is not marked
+    /// unknown (an opening would), it is still listed, and the listing
+    /// says it was handed out before; the sender's report settles it as
+    /// ever.  The lost turn's held action is withdrawn, and the mode is
+    /// the one given.
+    #[test]
+    fn an_agent_start_leaves_the_senders_work_as_it_is() {
+        let e = env();
+        let mut v = vessel(&e);
+        let (mut fx, _) = open_dispatch(&mut v);
+        fx.ask(&mut v, &pay("pay 1")).unwrap();
+        let [(_, before)] = &fx.hand_out(&v).unwrap()[..] else {
+            panic!()
+        };
+        assert!(!before, "handed out for the first time");
+        seal(&mut v, 1);
+
+        assert!(fx.agent_start(Mode::Hold, &mut v).unwrap().is_empty());
+        assert_eq!(
+            states(&v),
+            vec![(1, OutcomeState::DispatchAuthorized)],
+            "not marked unknown"
+        );
+        assert_eq!(fx.unanswered(), 1);
+        let [(r, before)] = &fx.hand_out(&v).unwrap()[..] else {
+            panic!()
+        };
+        assert_eq!(r.state, OutcomeState::DispatchAuthorized);
+        assert!(before, "still known as handed out");
+
+        // The mode given: the agent's next action is held; its turn is
+        // lost, and the next start withdraws it.
+        assert_eq!(fx.mode(), Mode::Hold);
+        assert!(matches!(
+            fx.ask(&mut v, &pay("pay 2")).unwrap(),
+            Asked::Held { .. }
+        ));
+        assert_eq!(
+            fx.agent_start(Mode::Dispatch, &mut v).unwrap(),
+            vec![OpId::new(2)]
+        );
+        assert_eq!(fx.mode(), Mode::Dispatch);
+
+        fx.report(
+            &mut v,
+            OpId::new(1),
+            &Answer::Applied {
+                receipt: b"k".to_vec(),
+            },
+        )
+        .unwrap();
+        assert_eq!(fx.unanswered(), 0);
+        assert!(fx.authorized());
     }
 
     /// P4 spec D34: an unknown effect closed by an operator as
