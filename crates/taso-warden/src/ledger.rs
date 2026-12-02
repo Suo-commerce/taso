@@ -303,6 +303,30 @@ impl Ledger {
         Ok((l, r))
     }
 
+    /// The agent's part of an opening, for a later start of the agent on a
+    /// ledger that stayed open (S5-a (a), 2026-12-02): the held proposals
+    /// of the turn that did not end are withdrawn
+    /// ([`Ledger::withdraw_lost_turn`]), and nothing else of
+    /// [`Ledger::open`] is done.  A released action keeps its state and
+    /// what a sender was handed stays handed: the sender is served whether
+    /// or not the agent runs, and the agent's restart says nothing about
+    /// what the sender did.  Nor is the coordinator asked what it counts:
+    /// that is of an opening, after which this ledger wrote every record
+    /// itself.  Called when the Vessel's files are back at its last Seal,
+    /// before the agent runs.  Returns the ops withdrawn.
+    pub fn agent_start<L: Layers>(
+        &mut self,
+        vessel: &mut Vessel<L>,
+    ) -> Result<Vec<OpId>, VesselError> {
+        let frames = vessel
+            .chronicle()
+            .frames()
+            .map_err(|e| VesselError::Chronicle(ChronicleError::Segment(e)))?;
+        let summary = crate::summary::Summary::of(&frames)
+            .map_err(|(lsn, error)| VesselError::Decode { lsn, error })?;
+        self.withdraw_lost_turn(vessel, &frames, &summary)
+    }
+
     /// True if effects may be dispatched: no open obligation.
     pub fn authorized(&self) -> bool {
         self.open.is_empty()
@@ -1510,6 +1534,73 @@ mod tests {
         let (_, r) = Ledger::open(Box::new(AlwaysPublish), &mut v, no_settle).unwrap();
         assert_eq!(r, Reconciled::default(), "nothing left to withdraw");
         assert_eq!(held_ops(&v), vec![1]);
+    }
+
+    /// S5-a (a): a later start of the agent on a ledger that stayed open
+    /// withdraws the lost turn's held proposals, as an opening does, with
+    /// the same record; what the Seal covers stays held, and a second
+    /// start finds nothing.
+    #[test]
+    fn an_agent_start_withdraws_the_lost_turns_proposals() {
+        let e = env();
+        let mut v = vessel(&e);
+        let (mut l, _) = open(&mut v);
+        l.propose(&mut v, &declared("covered", Consequence::Irreversible))
+            .unwrap();
+        seal_turn(&mut v, 1);
+        l.propose(&mut v, &declared("lost 1", Consequence::Irreversible))
+            .unwrap();
+        l.propose(&mut v, &declared("lost 2", Consequence::Irreversible))
+            .unwrap();
+
+        assert_eq!(
+            l.agent_start(&mut v).unwrap(),
+            vec![OpId::new(2), OpId::new(3)]
+        );
+        assert_eq!(held_ops(&v), vec![1], "what the Seal covers stays held");
+        let withdrawals: Vec<OutcomeRecord> = records(&v)
+            .into_iter()
+            .filter_map(|p| match p {
+                Payload::Outcome(o) if o.state == OutcomeState::ConfirmedNotApplied => Some(o),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(withdrawals.len(), 2);
+        assert!(withdrawals
+            .iter()
+            .all(|o| o.evidence.as_deref() == Some(WITHDRAWN.as_bytes())));
+        assert_eq!(l.next_op(), OpId::new(4), "no op id is used again");
+        assert!(l.agent_start(&mut v).unwrap().is_empty(), "nothing left");
+    }
+
+    /// S5-a (a): an agent start leaves a released action as it is.  An
+    /// opening marks one without an answer `OutcomeUnknown`; here its
+    /// sender may be acting on it now, and nothing is written about it,
+    /// whether its turn was sealed or lost.
+    #[test]
+    fn an_agent_start_leaves_released_actions_as_they_are() {
+        let e = env();
+        let mut v = vessel(&e);
+        let (mut l, _) = open(&mut v);
+        l.release(&mut v, &declared("sealed", Consequence::Irreversible))
+            .unwrap();
+        seal_turn(&mut v, 1);
+        l.release(&mut v, &declared("after", Consequence::Irreversible))
+            .unwrap();
+        let (before, authorized, obligations) = (records(&v), l.authorized(), l.open_obligations());
+
+        assert!(l.agent_start(&mut v).unwrap().is_empty());
+        assert_eq!(records(&v), before, "nothing written");
+        assert_eq!(
+            outcomes(&v),
+            vec![
+                (1, OutcomeState::DispatchAuthorized),
+                (2, OutcomeState::DispatchAuthorized)
+            ],
+            "neither is marked unknown"
+        );
+        assert_eq!(l.authorized(), authorized);
+        assert_eq!(l.open_obligations(), obligations);
     }
 
     /// What a holding Vessel adopted from a child it promoted is not of a
