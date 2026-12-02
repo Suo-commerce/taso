@@ -95,10 +95,13 @@
 //! 6. **runc**: a stale container of the same id is deleted (a backstop;
 //!    the startup sweep already removed it), then the agent runs in the
 //!    foreground on its own thread.
-//! 7. **Serve** both sockets until the agent exits: the agent's, and the
-//!    sender's at `<run_dir>/senders/<id>.sock` (the Warden's own, mode
-//!    0600, never mounted into the Vessel: only a sender lists released
-//!    effects and reports outcomes; [`crate::field::Socket`]).  Every Seal is published
+//! 7. **Serve** the agent's socket until the agent exits.  The sender's,
+//!    at `<run_dir>/senders/<id>.sock` (the Warden's own, mode 0600, never
+//!    mounted into the Vessel: only a sender lists released effects and
+//!    reports outcomes; [`crate::field::Socket`]), is not the run's: the
+//!    Vessel's owner serves it for the whole time the Vessel is open
+//!    here, and during a run its requests are answered between the
+//!    agent's ([`crate::field::SenderService`], [`WardenHold`]).  Every Seal is published
 //!    right after it is taken ([`SealPublisher`]): ship the `fs` section
 //!    and the log, advance the shipped anchor.  A failed publish is
 //!    counted and logged; the Seal stands and the next one catches up.
@@ -175,7 +178,10 @@ use crate::chronicle::Layers;
 use crate::chronicle::{Claim, LayerError, Recovery};
 use crate::coordinator::{Coord, CoordError};
 use crate::effects::{Effects, Mode};
-use crate::field::{serve_vessel, AfterSeal, Branches, FieldSocket, ServeEvent, Session};
+use crate::field::{
+    answer_sender, serve_vessel, AfterSeal, Branches, FieldSocket, SenderRequest, SenderService,
+    ServeEvent, Session,
+};
 use crate::owner::{self, Hold, Holding, Jobs, NotRun, Opening, Owner, Refusal};
 use crate::pack::{PackPublisher, Packs};
 use crate::quiesce::Watch;
@@ -2246,7 +2252,13 @@ impl crate::field::Tick<BlkLayers> for NodeTick<'_, '_, '_, '_> {
         self.verif.borrow_mut().tick(vessel);
         while let Some((job, done)) = self.jobs.try_next() {
             let look = job.may_leave_attempts();
-            self.node.do_job(vessel, effects.as_deref_mut(), job);
+            match effects.as_deref_mut() {
+                Some(fx) => self.node.do_job(vessel, fx, job),
+                // Every session of the Warden's has the open Vessel's
+                // engine: a job is never dropped unanswered for want of
+                // one.
+                None => unreachable!("a run's session has its Vessel's effect engine"),
+            }
             done.send(Ok(()));
             // A Never closes, a Sanction commits: nothing more to attempt
             // may be the case; a look is cheap.
@@ -2258,7 +2270,8 @@ impl crate::field::Tick<BlkLayers> for NodeTick<'_, '_, '_, '_> {
 }
 
 /// What a Vessel's owner is asked (D115): by the decider socket (D74), the
-/// verifiers' waiting list (N5a) and the TTL pass (§6.7).  The owner
+/// verifiers' waiting list (N5a), the TTL pass (§6.7) and the Vessel's
+/// sender (its socket).  The owner
 /// answers that the job was done, or why it was not handed to the Vessel;
 /// what the job found goes to the sender it carries.
 pub(crate) enum Job {
@@ -2283,6 +2296,17 @@ pub(crate) enum Job {
     /// The TTL pass (§6.7): purge it, or finish its committed purge.  What
     /// that did is said in the Warden's log.
     Purge,
+    /// A request of the Vessel's sender, from its socket
+    /// ([`SenderService`]; step 5 of the Warden as a service): answered
+    /// with [`answer_sender`], whether or not the agent runs.
+    Sender(
+        SenderRequest,
+        std::sync::mpsc::Sender<taso_field::protocol::Reply>,
+    ),
+    /// Nothing but its opening: a fork no source lists, which still
+    /// waits for its sender's answer, is opened so that its sender is
+    /// served (S5-b (a); [`Node::reopen_waiting_forks`]).
+    Wake,
 }
 
 impl Job {
@@ -3826,6 +3850,7 @@ pub struct Node {
 /// with its ledger open (D115 step 5).
 struct Opened {
     vessel: Vessel<BlkLayers>,
+    /// Its effect engine, opened by this opening (which reconciled).
     effects: Effects,
     publisher: SealPublisher,
     /// The last Seal, if its publish failed: retried before the agent's
@@ -3839,7 +3864,9 @@ struct Opened {
 /// What [`Node::recover`] leaves of an open Vessel: its ledger open, its
 /// Seals' publisher, and what the reset did.
 struct Recovered {
-    effects: Effects,
+    /// The effect engine, if this recovery opened it (an opening's does;
+    /// a later start of the agent uses the open Vessel's own).
+    effects: Option<Effects>,
     publisher: SealPublisher,
     /// The last Seal, if its publish failed: retried before the agent's
     /// first effect.
@@ -4521,6 +4548,74 @@ impl Node {
         Ok(owner)
     }
 
+    /// Bind and serve the sender's socket of Vessel `id`, which its owner
+    /// is opening (C5: the Warden's own, never mounted into the Vessel; one
+    /// per Vessel, so its path says whose; step 5 of the Warden as a
+    /// service: for the whole time the Vessel is open, not for a run).
+    ///
+    /// Each request goes to the Vessel's owner as a [`Job::Sender`].  It
+    /// never makes an owner: with none (the Vessel was purged, this Warden
+    /// is stopping) the connection ends.  What the owner refuses is the
+    /// sender's reply: `Fenced` when the owner found the Vessel held by
+    /// another Warden, else the reason as an internal error (it could not
+    /// be opened here, the coordinator could not be asked).
+    fn start_sender(&self, id: ChronicleId) -> Result<SenderService, DaemonError> {
+        use taso_field::protocol::{ErrorCode, Reply};
+        let senders = self.config.run_dir.join("senders");
+        std::fs::create_dir_all(&senders).map_err(io("sender socket dir"))?;
+        std::fs::set_permissions(
+            &senders,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .map_err(io("sender socket dir"))?;
+        let node = self.this.clone();
+        let ask = move |req: SenderRequest| -> Option<Reply> {
+            let node = node.upgrade()?;
+            let owner = node.owners().get(id.as_bytes()).map(|e| e.owner.clone())?;
+            let (tx, rx) = std::sync::mpsc::channel();
+            match owner.ask(Job::Sender(req, tx))? {
+                Ok(()) => rx.recv().ok(),
+                Err(why) => Some(Reply::Error {
+                    code: if owner.state() == owner::State::Fenced {
+                        ErrorCode::Fenced
+                    } else {
+                        ErrorCode::Internal
+                    },
+                    message: why,
+                }),
+            }
+        };
+        let said = format!(
+            "taso-wardend[{}] {}",
+            self.config.warden.get(),
+            self.subject_or_id(id)
+        );
+        let on_event = move |e: ServeEvent<'_>| {
+            match e {
+            ServeEvent::Ended(c) => {
+                eprintln!("{said}: {:?} connection ended: {:?}", c.socket, c.ended)
+            }
+            ServeEvent::Fenced { request, message } => eprintln!(
+                "{said}: fenced: its sender's {request} refused, another Warden holds this Vessel now: {message}"
+            ),
+            ServeEvent::Refused {
+                socket,
+                open,
+                refused,
+            } => eprintln!(
+                "{said}: {socket:?} connection refused: {open} open (at most {}), {refused} refused so far",
+                crate::field::MAX_CONNECTIONS_PER_SOCKET
+            ),
+        }
+        };
+        SenderService::start(
+            senders.join(format!("{}.sock", id_hex(id))),
+            Box::new(ask),
+            Box::new(on_event),
+        )
+        .map_err(io("sender socket"))
+    }
+
     /// Hand `job` to the owner of Vessel `id` and wait until it is done
     /// (at most `wait`, if set).  Done: what it found is in the sender the
     /// job carries.
@@ -5048,7 +5143,7 @@ impl Node {
     /// here only while it runs, or while its run or an attempt of its
     /// owner's is still ending: the answer is that its session has it (on a
     /// Vessel no agent runs its owner does them itself, [`WardenHold`]).
-    fn do_job(&self, vessel: &mut Vessel<BlkLayers>, effects: Option<&mut Effects>, job: Job) {
+    fn do_job(&self, vessel: &mut Vessel<BlkLayers>, effects: &mut Effects, job: Job) {
         match job {
             Job::Decide(op, ruling, peer, tx) => {
                 use crate::decidesrv::{Ruled, Ruling};
@@ -5064,40 +5159,16 @@ impl Node {
                     Err(DecideError::Vessel(e)) => Err(format!("Vessel {}: {e}", id_hex(id))),
                     Err(e) => Ok(Ruled::Refused(e.to_string())),
                 };
-                let r = match (&ruling, effects) {
-                    (Ruling::Approve, Some(fx)) => done(fx.approve(vessel, OpId::new(op))),
-                    (Ruling::Deny(why), Some(fx)) => done(fx.deny(vessel, OpId::new(op), why)),
-                    // An approved action is handed to the Vessel's sender,
-                    // and that is served only while the Vessel runs with
-                    // its effect engine: approved now it would be an
-                    // obligation nobody could be handed.
-                    (Ruling::Approve, None) => Ok(Ruled::Refused(format!(
-                        "Vessel {} is not running on this node: an approved action is handed to its sender, which is served while it runs; approve it while it runs",
-                        id_hex(id)
-                    ))),
-                    // A denial sends nothing: the ledger is opened for it
-                    // (as a start opens it: a lost turn's proposals are
-                    // withdrawn first).
-                    (Ruling::Deny(why), None) => self
-                        .packs(id)
-                        .map_err(|e| e.to_string())
-                        .and_then(|packs| {
-                            let publisher =
-                                PackPublisher::new(packs, self.coord.clone(), self.config.warden);
-                            Effects::open(Mode::Hold, Box::new(publisher), vessel)
-                                .map_err(|e| e.to_string())
-                        })
-                        .map_err(|e| format!("Vessel {}: its ledger: {e}", id_hex(id)))
-                        .and_then(|(mut fx, _)| done(fx.deny(vessel, OpId::new(op), why))),
-                    (Ruling::Resolve(resolution, why), Some(fx)) => {
-                        resolve_open(fx, vessel, op, *resolution, why, peer)
+                // On any open Vessel, its agent running or not (§1.9;
+                // before step 5 of the Warden as a service an approval
+                // and a resolution were refused on a Vessel not running:
+                // its sender was served only by its run).
+                let r = match &ruling {
+                    Ruling::Approve => done(effects.approve(vessel, OpId::new(op))),
+                    Ruling::Deny(why) => done(effects.deny(vessel, OpId::new(op), why)),
+                    Ruling::Resolve(resolution, why) => {
+                        resolve_open(effects, vessel, op, *resolution, why, peer)
                     }
-                    // Review fix R (a): on a running Vessel, whose
-                    // session holds what its sender was handed.
-                    (Ruling::Resolve(..), None) => Ok(Ruled::Refused(format!(
-                        "Vessel {} is not running on this node: an open effect is resolved while the Vessel runs",
-                        id_hex(id)
-                    ))),
                 };
                 eprintln!(
                     "taso-wardend[{}] {}: {} from uid {} pid {}: {}",
@@ -5135,6 +5206,11 @@ impl Node {
             Job::Proposals(tx) => {
                 let _ = tx.send(vessel.held_proposals().map_err(|e| e.to_string()));
             }
+            Job::Sender(req, tx) => {
+                let _ = tx.send(answer_sender(vessel, Some(effects), req));
+            }
+            // It is open: that was all.
+            Job::Wake => {}
             Job::Verdict(req, peer, tx) => {
                 let r = self
                     .packs(vessel.id())
@@ -5731,13 +5807,15 @@ impl Node {
     /// good, and with it the fork (not promoted, not purged).  So at
     /// each start of a Vessel that may fork, every fork slot of its is
     /// looked at: a fork with a log on this node and a released action
-    /// without a terminal outcome is added to the set, marked
-    /// [`Requested::sender_only`].  Its run starts no agent; it serves
-    /// the sender's socket until each action is answered.
+    /// without a terminal outcome is opened by its owner
+    /// ([`Job::Wake`]), which serves its sender and keeps it open until
+    /// each action is answered ([`WardenHold::keep`], S5-b (a)).  No
+    /// agent is run and no run is made (before step 5 of the Warden as a
+    /// service it was run again with a stand-in for its agent, "for its
+    /// sender only").
     ///
-    /// A fork this life already runs or ran is in the registry and is
-    /// left alone.  A log that cannot be read is logged, and looked at
-    /// again at the Vessel's next start.
+    /// A fork that is open here already is left alone.  A log that cannot
+    /// be read is logged, and looked at again at the Vessel's next start.
     fn reopen_waiting_forks(&self, vc: &VesselConf) {
         let Some(forks) = &vc.forks else {
             return;
@@ -5745,21 +5823,45 @@ impl Node {
         for &slot in &forks.slots {
             let name = ForksConf::child_name(&vc.subject, slot);
             let id = vessel_id(vc.namespace, name.as_bytes());
-            if self.requested.contains(id.as_bytes()) {
+            // Open already (made in this life of the Warden, listed by a
+            // source, or opened by an earlier start of this parent).
+            if self
+                .owners()
+                .get(id.as_bytes())
+                .is_some_and(|e| e.owner.state() != owner::State::Closed)
+            {
                 continue;
             }
             match self.host().waiting_fork(id) {
-                Ok(Some((ops, seal))) if !ops.is_empty() => {
-                    if self.requested.add_waiting(ForksConf::child(vc, slot, seal)) {
-                        let list: Vec<String> = ops.iter().map(|o| o.get().to_string()).collect();
-                        self.log(
+                Ok(Some((ops, _seal))) if !ops.is_empty() => {
+                    let list: Vec<String> = ops.iter().map(|o| o.get().to_string()).collect();
+                    // Not waited for: the fork's owner opens it on its own
+                    // thread, after this start if it needs this parent.
+                    let asked = match self.owner_of(id, None) {
+                        Ok(owner) => match owner.ask_within(Job::Wake, Duration::ZERO) {
+                            Ok(None) => Err("its owner has ended".to_string()),
+                            Ok(Some(Err(why))) => Err(why),
+                            Ok(Some(Ok(()))) | Err(owner::TimedOut) => Ok(()),
+                        },
+                        Err(e) => Err(e),
+                    };
+                    match asked {
+                        Ok(()) => self.log(
                             vc,
                             format_args!(
-                                "its fork {name:?} still waits for its sender's answer to {} released action(s) (op {}): running it again for its sender only",
+                                "its fork {name:?} still waits for its sender's answer to {} released action(s) (op {}): opened here for its sender",
                                 ops.len(),
                                 list.join(", ")
                             ),
-                        );
+                        ),
+                        Err(e) => self.log(
+                            vc,
+                            format_args!(
+                                "its fork {name:?} still waits for its sender's answer to {} released action(s) (op {}), and could not be opened for its sender ({e}): looked at again at the next start",
+                                ops.len(),
+                                list.join(", ")
+                            ),
+                        ),
                     }
                 }
                 Ok(_) => {}
@@ -5807,7 +5909,8 @@ impl Node {
             publisher,
             unpublished,
             settled,
-        } = self.recover(id, &mut vessel, vc, who, rebuilt_here)?;
+        } = self.recover(id, &mut vessel, None, vc, who, rebuilt_here)?;
+        let effects = effects.expect("a recovery given no engine opens one");
         Ok(Opened {
             vessel,
             effects,
@@ -5832,6 +5935,7 @@ impl Node {
         &self,
         id: ChronicleId,
         vessel: &mut Vessel<BlkLayers>,
+        engine: Option<&mut Effects>,
         vc: Option<&VesselConf>,
         who: &Who<'_>,
         rebuilt_here: bool,
@@ -5964,8 +6068,6 @@ impl Node {
                 NominatedBy::Config,
             );
         }
-        let effects_publisher =
-            PackPublisher::new(self.packs(id)?, self.coord.clone(), self.config.warden);
         // Who may release effects: the entry's say, else the node's
         // default (c-e), else by origin (a fork holds).
         let mode = EffectsConf::mode(
@@ -5974,12 +6076,48 @@ impl Node {
                 .or(self.config.effects),
             &vessel.lineage().origin,
         );
-        let (mut effects, reconciled) =
-            Effects::open(mode, Box::new(effects_publisher), &mut *vessel)?;
-        self.say(
-            who,
-            format_args!("effects ({mode:?}) reconciled: {reconciled:?}"),
-        );
+        // At an opening the ledger is opened, which reconciles.  Before a
+        // later start of the agent the open Vessel's engine does only the
+        // agent's part (S5-a (a)): its sender is served meanwhile and may
+        // be acting on a released action now.
+        let mut opened_here = None;
+        let effects: &mut Effects = match engine {
+            None => {
+                let effects_publisher =
+                    PackPublisher::new(self.packs(id)?, self.coord.clone(), self.config.warden);
+                let (fx, reconciled) =
+                    Effects::open(mode, Box::new(effects_publisher), &mut *vessel)?;
+                self.say(
+                    who,
+                    format_args!("effects ({mode:?}) reconciled: {reconciled:?}"),
+                );
+                opened_here.insert(fx)
+            }
+            Some(fx) => {
+                let withdrawn = fx.agent_start(mode, &mut *vessel)?;
+                self.say(
+                    who,
+                    format_args!(
+                        "effects ({mode:?}): its ledger stayed open; {} held action(s) of the turn that did not end withdrawn{}; {} released action(s) wait for their outcome, as before",
+                        withdrawn.len(),
+                        if withdrawn.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " (op {})",
+                                withdrawn
+                                    .iter()
+                                    .map(|o| o.get().to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        },
+                        fx.unanswered()
+                    ),
+                );
+                fx
+            }
+        };
         // A promotion recorded but not adopted (the Warden died in
         // between): finished before the agent runs, from the child's log
         // on this node.  Without that log the Vessel does not start: it
@@ -6143,7 +6281,7 @@ impl Node {
         }
 
         Ok(Recovered {
-            effects,
+            effects: opened_here,
             publisher,
             unpublished,
             settled,
@@ -6272,7 +6410,6 @@ impl Node {
             .unwrap_or_else(|| crate::timing::span("start.total"));
         let id = vc.id();
         let Ready {
-            mut effects,
             mut publisher,
             mut unpublished,
             start,
@@ -6286,9 +6423,15 @@ impl Node {
                 );
                 // Said at each start of the agent, as at an opening.
                 self.log(vc, format_args!("dataset {}", open.vessel.dataset()));
-                let r = self.recover(id, &mut open.vessel, Some(vc), &Who::Entry(vc), false)?;
+                let r = self.recover(
+                    id,
+                    &mut open.vessel,
+                    Some(&mut open.effects),
+                    Some(vc),
+                    &Who::Entry(vc),
+                    false,
+                )?;
                 Ready {
-                    effects: r.effects,
                     publisher: r.publisher,
                     unpublished: r.unpublished,
                     start: Start::Open,
@@ -6301,6 +6444,9 @@ impl Node {
         // lost its reset only, which the Warden's log names (D93).
         let verdict = open.verdict.take().unwrap_or(Verdict::Clean);
         let vessel = &mut open.vessel;
+        // The open Vessel's engine: its sender is served by the owner
+        // before, during and after this run (step 5).
+        let effects = &mut open.effects;
         // The holding this run is: another one at the coordinator is a
         // fence (finding 6).
         let held_at = vessel.chronicle().epoch();
@@ -6385,21 +6531,6 @@ impl Node {
         let socket = FieldSocket::bind(dir.join("field.sock")).map_err(io("field socket"))?;
         std::os::unix::fs::chown(socket.path(), Some(uid), Some(uid))
             .map_err(io("field socket owner"))?;
-        // The sender socket (C5): the Warden's own, never mounted into the
-        // Vessel; one per Vessel, so its path says whose.
-        let senders = self.config.run_dir.join("senders");
-        std::fs::create_dir_all(&senders).map_err(io("sender socket dir"))?;
-        std::fs::set_permissions(
-            &senders,
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .map_err(io("sender socket dir"))?;
-        let sender = FieldSocket::bind(senders.join(format!("{}.sock", id_hex(id))))
-            .map_err(io("sender socket"))?;
-        self.log(
-            vc,
-            format_args!("sender socket {}", sender.path().display()),
-        );
 
         let spec = VesselSpec {
             id: container_id(id, self.config.warden),
@@ -6443,19 +6574,6 @@ impl Node {
             });
         }
 
-        // A fork of an earlier life of this Warden, here again for its
-        // sender only (design §1f, [`Node::reopen_waiting_forks`]): no
-        // agent is started, and the run is the wait for its sender.
-        let sender_only = self.requested.sender_only(id.as_bytes());
-        if sender_only {
-            self.log(
-                vc,
-                format_args!(
-                    "here for its sender only: {} released action(s) have no outcome yet, and its agent is not run again",
-                    effects.unanswered()
-                ),
-            );
-        }
         let exited = Arc::new(AtomicBool::new(false));
         let agent = {
             let (exited, id) = (exited.clone(), spec.id.clone());
@@ -6465,10 +6583,6 @@ impl Node {
             // no container was started: the run ends here with the error.
             std::thread::Builder::new()
                 .spawn(move || {
-                    if sender_only {
-                        exited.store(true, Ordering::SeqCst);
-                        return Ok((true, String::new()));
-                    }
                     let r = runc.run(&bundle_dir, &id);
                     let _ = runc.delete(&id);
                     exited.store(true, Ordering::SeqCst);
@@ -6540,20 +6654,11 @@ impl Node {
             threads: Some((agent, stopper)),
         };
 
-        // Both sockets, every connection on its own thread, every request
-        // handled here, one at a time (C5).
+        // The agent's socket, every connection on its own thread, every
+        // request handled here, one at a time (C5).  The sender's socket
+        // is the open Vessel's, not the run's ([`SenderService`]): its
+        // requests come to this run as its owner's (the tick below).
         let mut connections = 0;
-        // A fork made on its agent's request is run in this life of the
-        // Warden and in no later one, so this run is its sender's last
-        // chance to report: once its agent is gone, the sender's socket
-        // stays served until every released action has its outcome
-        // (design §1f).  Not when the run ends to start again at once (a
-        // promotion), nor when this Warden is stopping.  A Vessel the
-        // source lists does not wait: it is started again with the Warden
-        // and serves its sender then (waiting here kept a Warden with a
-        // fixed list from ever ending when no sender came: the test VM
-        // 2026-11-23, blkpool and f6fork timed out on 3280f34).
-        let last_run = vc.restart == Restart::Never && self.requested.runs_once(id.as_bytes());
         // Fenced: another Warden holds the Vessel now (the maturity
         // review's finding 6; D&D 6 (a) + (d), 2026-11-27).  Its agent is
         // stopped and the run says so: the supervisor does not start it
@@ -6599,8 +6704,6 @@ impl Node {
             );
         }
         let (run_fenced_end, run_fenced) = (fenced_end.clone(), fenced.clone());
-        let (warden_stop, promoted_now) = (stop.clone(), promoted.clone());
-        let linger = move || last_run && !warden_stop.requested() && !promoted_now.requested();
         let stop = || exited.load(Ordering::SeqCst);
         let watch = if rt.quiescence.is_empty() {
             None
@@ -6630,7 +6733,7 @@ impl Node {
                     jobs,
                 };
                 let mut session = Session::new(&mut *vessel, verdict)?
-                    .with_effects(&mut effects)
+                    .with_effects(&mut *effects)
                     .with_after_seal(&mut publisher)
                     .with_branches(&mut branches)
                     .with_nominations(&mut nominations)
@@ -6644,9 +6747,7 @@ impl Node {
                 let served = serve_vessel(
                     &mut session,
                     &socket,
-                    &sender,
                     &stop,
-                    &linger,
                     Duration::from_millis(20),
                     &mut |e| match e {
                         ServeEvent::Ended(c) => {
@@ -6672,12 +6773,6 @@ impl Node {
                             // the agent (FENCED_GRACE).
                             run_fenced_end.request();
                         }
-                        ServeEvent::Waiting { unanswered } => self.log(
-                            vc,
-                            format_args!(
-                                "its agent is gone and {unanswered} released action(s) have no outcome yet: the sender's socket stays open until its sender has answered each"
-                            ),
-                        ),
                         ServeEvent::Refused {
                             socket,
                             open,
@@ -6700,13 +6795,14 @@ impl Node {
                 // on the node's waiting list (N5a).  While they end (up to
                 // `verifier.wall_seconds` each) the requests its owner is
                 // asked are done here, as on a Vessel no agent runs: the
-                // session and its sender's socket are gone (S4-b; before
-                // rev. 42 such a request was told to ask again).
+                // session is gone, and its sender is served as its
+                // reviewer is (S4-b; before rev. 42 such a request was
+                // told to ask again).
                 let mut verif = verif.borrow_mut();
                 while verif.step(&mut *vessel) {
                     if let Some((job, done)) = jobs.next_within(ATTEMPT_STEP) {
                         let look = job.may_leave_attempts();
-                        self.do_job(&mut *vessel, None, job);
+                        self.do_job(&mut *vessel, &mut *effects, job);
                         done.send(Ok(()));
                         if look {
                             verif.want();
@@ -6739,21 +6835,22 @@ impl Node {
             return Err(DaemonError::Io("the runc thread panicked".into()));
         }
         let agent = agent.ok().and_then(Result::ok);
-        if sender_only {
-            self.log(
-                vc,
-                format_args!(
-                    "its sender's socket is closed: {} released action(s) still without an outcome",
-                    effects.unanswered()
-                ),
-            );
-        } else if let Some((ok, err)) = &agent {
+        if let Some((ok, err)) = &agent {
             self.log(
                 vc,
                 format_args!(
                     "agent exited {}{}",
                     if *ok { "ok" } else { "with failure: " },
                     if *ok { "" } else { err.trim() }
+                ),
+            );
+        }
+        if effects.unanswered() > 0 {
+            self.log(
+                vc,
+                format_args!(
+                    "its agent is gone and {} released action(s) have no outcome yet: its sender is served while the Vessel is open here",
+                    effects.unanswered()
                 ),
             );
         }
@@ -6811,6 +6908,13 @@ impl Node {
 /// epoch, until it is closed.
 pub(crate) struct OpenVessel {
     vessel: Vessel<BlkLayers>,
+    /// Its effect engine, for the whole time it is open (step 5): what a
+    /// reviewer decides and its sender reports goes through it whether
+    /// or not the agent runs, and it knows what its sender was handed.
+    effects: Effects,
+    /// Its sender's socket, served for the whole time it is open.  Closed
+    /// with it.
+    sender: SenderService,
     /// What the opening's recovery left for the run that caused the
     /// opening.  Any other run does the recovery again first
     /// ([`Node::recover`], S4-c).
@@ -6831,7 +6935,6 @@ pub(crate) struct OpenVessel {
 
 /// What a run needs of an open Vessel's recovery.
 struct Ready {
-    effects: Effects,
     publisher: SealPublisher,
     unpublished: Option<(Position, String)>,
     start: Start,
@@ -6909,10 +7012,23 @@ impl Hold for WardenHold {
             }
         };
         let for_run = start_total.is_some();
+        // Open means its sender is served: a socket that cannot be bound
+        // fails the opening, and what was opened is closed again.
+        let sender = node.start_sender(self.id)?;
+        eprintln!(
+            "taso-wardend[{}] {}: sender socket {}",
+            node.config.warden.get(),
+            match self.entry() {
+                Some(vc) if for_run => vc.subject,
+                _ => id_hex(self.id),
+            },
+            sender.path().display()
+        );
         Ok(OpenVessel {
             vessel: opened.vessel,
+            effects: opened.effects,
+            sender,
             ready: for_run.then_some(Ready {
-                effects: opened.effects,
                 publisher: opened.publisher,
                 unpublished: opened.unpublished,
                 start: opened.start,
@@ -6992,12 +7108,14 @@ impl Hold for WardenHold {
                         id_hex(self.id),
                         match job {
                             Job::Proposals(_) => "opened here for a reviewer's list (4a)",
+                            Job::Wake => "opened here for its sender: a released action still waits for its outcome (S5-b)",
+                            Job::Sender(..) => "opened here for its sender",
                             _ => "opened here for the decider (D74)",
                         },
                     );
                 }
                 let look = job.may_leave_attempts();
-                node.do_job(&mut open.vessel, None, job);
+                node.do_job(&mut open.vessel, &mut open.effects, job);
                 open.look_again |= look && open.attempting;
             }
         }
@@ -7051,20 +7169,29 @@ impl Hold for WardenHold {
         matches!(out, Ok(r) if r.fenced)
     }
 
-    /// Kept open: a Vessel a source lists (A-4 (a)), unless it is spent or
-    /// its log has failed or been fenced under a request: then it is
-    /// closed, and what needs it next opens it anew.  A Vessel no source
-    /// lists is opened for each request and closed after it, as before
-    /// rev. 42.
+    /// Kept open: a Vessel a source lists (A-4 (a)), and one no source
+    /// lists while a released action of its still waits for its outcome
+    /// (S5-b (a), 2026-12-02: its sender is served only while it is open;
+    /// this is what a fork's run staying alive for its sender was before
+    /// step 5).  Not one that is spent, or whose log has failed or been
+    /// fenced under a request: it is closed, and what needs it next opens
+    /// it anew.  Any other Vessel no source lists is opened for each
+    /// request and closed after it, as before rev. 42.
     fn keep(&self, open: &OpenVessel) -> bool {
         let log = open.vessel.chronicle();
-        !open.spent && !log.is_fenced() && !log.is_poisoned() && self.is_listed()
+        !open.spent
+            && !log.is_fenced()
+            && !log.is_poisoned()
+            && (self.is_listed() || open.effects.unanswered() > 0)
     }
 
-    /// Nothing is flushed at a close: every record was durable when it was
-    /// acknowledged, and a close is as a stop (D92).
+    /// Its sender's socket is closed first (a reply on its way still
+    /// arrives, [`SenderService::close`]).  Nothing is flushed: every
+    /// record was durable when it was acknowledged, and a close is as a
+    /// stop (D92).
     fn close(&self, open: OpenVessel) {
-        drop(open);
+        let OpenVessel { sender, .. } = open;
+        sender.close();
     }
 
     fn refused(&self, why: Refusal<'_, DaemonError>) -> Result<(), String> {
@@ -7106,7 +7233,7 @@ fn fork_ended(vc: &VesselConf, rt: &RuntimeConf, report: &Result<Report, DaemonE
 }
 
 /// Review fix R (a): the operator's answer for the open effect `op` of
-/// a running Vessel, recorded with the peer's uid as its actor (the
+/// an open Vessel, recorded with the peer's uid as its actor (the
 /// decider socket is the authentication).
 fn resolve_open<L: crate::chronicle::Layers>(
     fx: &mut Effects,
