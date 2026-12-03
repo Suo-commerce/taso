@@ -655,29 +655,29 @@ expect "node 1: exit 0" is "$RC" 0
 
 # Step 5 of the Warden as a service: an open Vessel's sender is served
 # with no agent, so the sender may be the one to find the fence.
-say "14. node 2 takes w over while it is open and idle on node 1; w's sender then greets node 1 (predict: node 2 exit 0, w reborn there; the sender's Hello refused as Fenced, exit 1; node 1 says so once and closes w: its sender socket is gone; a reviewer's request after it is refused as fenced; node 1 exit 0)"
-vconf w 'exit 0'
+say "14. node 2 takes sf over while it is open and idle on node 1; sf's sender then greets node 1 (predict: node 2 exit 0, sf reborn there; the sender's Hello refused as Fenced, exit 1; node 1 says so once and closes sf: its sender socket is gone; a reviewer's request after it is refused as fenced; node 1 exit 0)"
+vconf sf 'exit 0'
 vconf q4 'exit 0'
 config 1 "$W/s5-1.json" \
-    "$(vessel w 23 "$(runtime_json 1 50)")" \
+    "$(vessel sf 23 "$(runtime_json 1 50)")" \
     "$(vessel q4 24 "$(runtime_json 40 1000)")"
 env timeout 600 "$BIN/taso-wardend" "$W/s5-1.json" >"$W/out/14-s5-1.out" 2>"$W/out/14-s5-1.err" &
 BG_WARDEN=$!
 for _ in $(seq 300); do
-    grep -q '^w: ' "$W/out/14-s5-1.out" 2>/dev/null && break
+    grep -q '^sf: ' "$W/out/14-s5-1.out" 2>/dev/null && break
     sleep 0.2
 done
-expect "w's run ended on node 1 while q4 still runs" test -n "$(grep '^w: ' "$W/out/14-s5-1.out" 2>/dev/null)" -a -z "$(grep '^q4: ' "$W/out/14-s5-1.out" 2>/dev/null)"
-WDS=$(dataset_of 14-s5-1 w); WID=${WDS##*/v-}
+expect "sf's run ended on node 1 while q4 still runs" test -n "$(grep '^sf: ' "$W/out/14-s5-1.out" 2>/dev/null)" -a -z "$(grep '^q4: ' "$W/out/14-s5-1.out" 2>/dev/null)"
+WDS=$(dataset_of 14-s5-1 sf); WID=${WDS##*/v-}
 WSOCK="$W/run1/senders/$WID.sock"
-expect "w's sender socket is served with no agent" test -S "$WSOCK"
+expect "sf's sender socket is served with no agent" test -S "$WSOCK"
 WH=""; WE=""
 read -r WH WE < <(owner_of 1 "$WID") || true
-expect "node 1 holds w" is "$WH" 1
-config 2 "$W/s5-2.json" "$(vessel w 23 "$(runtime_json 1 50), \"takeover\": {\"holder\": ${WH:-0}, \"epoch\": ${WE:-0}}")"
+expect "node 1 holds sf" is "$WH" 1
+config 2 "$W/s5-2.json" "$(vessel sf 23 "$(runtime_json 1 50), \"takeover\": {\"holder\": ${WH:-0}, \"epoch\": ${WE:-0}}")"
 wardend 14-s5-2 2 "$W/s5-2.json"
 expect "node 2: exit 0" is "$RC" 0
-expect "w reborn on node 2" is "$(count 14-s5-2.err '\] w: reborn at epoch')" 1
+expect "sf reborn on node 2" is "$(count 14-s5-2.err '\] sf: reborn at epoch')" 1
 R=0
 python3 scripts/p3-review-agent.py sender --socket "$WSOCK" --receipt - --timeout 5 >"$W/out/14-s5.sender" 2>&1 || R=$?
 expect "the sender's Hello to node 1: exit 1" is "$R" 1
@@ -685,9 +685,9 @@ expect "refused as Fenced" is "$(grep -c "Hello refused: .*Fenced" "$W/out/14-s5
 expect "node 1 said the fence once" is "$(count 14-s5-1.err "\] $WID: fenced: Warden 2 holds this Vessel now")" 1
 expect "node 1 said which request found it" is "$(count 14-s5-1.err "fenced: its sender's Hello refused, another Warden holds this Vessel now")" 1
 for _ in $(seq 50); do [ -e "$WSOCK" ] || break; sleep 0.1; done
-expect "w is closed on node 1: its sender socket is gone" test ! -e "$WSOCK"
+expect "sf is closed on node 1: its sender socket is gone" test ! -e "$WSOCK"
 R=0
-"$BIN/taso-ctl" proposals w --config "$W/s5-1.json" >"$W/out/14-s5.ask" 2>&1 || R=$?
+"$BIN/taso-ctl" proposals sf --config "$W/s5-1.json" >"$W/out/14-s5.ask" 2>&1 || R=$?
 expect "a reviewer's request after it: exit 1" is "$R" 1
 expect "refused as fenced" is "$(grep -c 'another Warden holds it now (fenced' "$W/out/14-s5.ask" || true)" 1
 RC=0; wait "$BG_WARDEN" || RC=$?
