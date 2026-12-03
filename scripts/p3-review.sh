@@ -45,15 +45,16 @@
 # E  a Vessel with no agent, and an agent started again (step 5 of the
 #    Warden as a service: an open Vessel keeps its ledger and its
 #    sender is served whether or not its agent runs)
-#   E1  S holds; x and y are held and sealed, x is approved, z is asked
-#       for in a turn that does not end
+#   E1  S holds; x (which cannot be undone) and y are held and sealed,
+#       x is approved, z is asked for in a turn that does not end
 #   E2  a sender lists x and reports nothing
 #   E3  S's agent fails; the Warden starts it again on the open Vessel:
 #       z is withdrawn, x is left as it is (not unknown)
 #   E4  the sender lists x again, marked as handed out before, and
 #       reports it unknown
 #   E5  S's agent exits; S is open with no agent
-#   E6  the reviewer resolves x and approves y there
+#   E6  there, y is not approved while x is open; the reviewer
+#       resolves x, then approves y
 #   E7  a sender is offered y there and reports it
 #   E8  nothing is held or open; the Warden ends by itself, exit 0
 #
@@ -602,7 +603,10 @@ SDS=$(ds_of "$S") || die "S never started"
 SN=$(hello "$SDS") || die "S's agent never said hello"
 KDS=$(ds_of "$K") || die "K never started"
 KN=$(hello "$KDS") || die "K's agent never said hello"
-R=$(tell "$SDS" "$SN" '{"do":"effect","call":1,"request":"GET https://example.org/x"}')
+# x cannot be undone ("Irreversible"): if its outcome stays unknown it
+# is an open effect that an operator resolves, and nothing more is
+# released until then.  Every other action here mutates nothing.
+R=$(tell "$SDS" "$SN" '{"do":"effect","call":1,"request":"GET https://example.org/x","consequence":"Irreversible"}')
 OPX=$(j "$R" 'd["op"]')
 R=$(tell "$SDS" "$SN" '{"do":"effect","call":2,"request":"GET https://example.org/y"}')
 OPY=$(j "$R" 'd["op"]')
@@ -652,6 +656,8 @@ else
 fi
 sleep 1   # the run's end, after its line
 # x first: while its outcome is unknown nothing more is released.
+R=$(ctl approve "$S" "$OPY")
+check "E6 while x is open, y is not approved" "$R" '"refused" in d and "approved" not in d'
 R=$(ctl resolve "$S" "$OPX" applied the provider shows it)
 check "E6 x is resolved on a Vessel with no agent" "$R" 'd.get("resolved") == "applied"'
 R=$(ctl approve "$S" "$OPY")
