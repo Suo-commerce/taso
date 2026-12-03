@@ -174,7 +174,8 @@ def agent(args):
         if do == "effect":
             rep = ask(sock, relay.encode_effect(
                 cmd["call"], "fetch", cmd["request"].encode(), b"",
-                ("ProviderDeduplicated", uuid.uuid4().bytes), "NoExternalMutation", b"test"))
+                ("ProviderDeduplicated", uuid.uuid4().bytes),
+                cmd.get("consequence", "NoExternalMutation"), b"test"))
         elif do == "turn_end":
             rep = ask(sock, relay.encode_transcript(f"turn {turn}".encode()))
             if rep["type"] == "Recorded":
