@@ -33,6 +33,13 @@
 //! is ([`Ruling::Resolve`]): the peer's uid is the actor recorded with
 //! it, since the socket is the authentication.
 //!
+//! **The control requests** (version 5, spec D116: this socket is the
+//! node's one control socket).  `Fork`, `Promote`, `Takeover`, `Nominate`
+//! and `Purge` are each an [`Act`] handed to the Warden ([`Decide::act`]),
+//! with the peer.  What the Warden answers comes back as it is: done
+//! (now or before), a fork's child, not done with why, or (an `Error`)
+//! not answerable now.  The connection stays open after each.
+//!
 //! Normative reference: `Taso_spec_p4_contracts` rev. 22, BLAKE3
 //! `f3a54561505ebef478c43426273d79c789ec60dc74d0ff9c74ae0455720bde46`.
 
@@ -46,7 +53,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use taso_core::contract::{Peer, VerdictRequest};
+use std::collections::BTreeSet;
+use taso_core::contract::{PathClass, Peer, VerdictRequest};
 use taso_core::decider::{
     PendingItem, ProposalItem, Reply, Request, Resolution, VerdictAnswer, VERSION,
 };
@@ -105,6 +113,134 @@ pub trait Decide: Send + Sync {
         let _ = (vessel, op, ruling, peer);
         Err("this Warden decides no proposals".into())
     }
+    /// `peer`'s control request (D116).  `Ok`: done, or not done with
+    /// why (nothing changed).  `Err`: this node could not answer now; the
+    /// same request may be sent again.
+    fn act(&self, act: &Act, peer: Peer) -> Result<Acted, String> {
+        let _ = (act, peer);
+        Err("this Warden takes no control requests".into())
+    }
+}
+
+/// An operator's act on one Vessel (D116): what a control request asks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Fork a child of `parent` from its shipped Seal `at` (`None`: the
+    /// newest), in the first free of its fork slots.
+    Fork {
+        /// The parent.
+        parent: ChronicleId,
+        /// The Seal.
+        at: Option<Lsn>,
+    },
+    /// Promote `child`, a fork of `parent`, at the child's Seal `at`
+    /// (`None`: its newest).
+    Promote {
+        /// The parent.
+        parent: ChronicleId,
+        /// Its fork.
+        child: ChronicleId,
+        /// The child's Seal.
+        at: Option<Lsn>,
+    },
+    /// Take `vessel` over from the holding `holder` at `epoch`.
+    Takeover {
+        /// The Vessel.
+        vessel: ChronicleId,
+        /// The Warden that holds it.
+        holder: u64,
+        /// Its epoch.
+        epoch: u64,
+    },
+    /// Nominate `vessel`'s Seal `seal` (`None`: the newest) with the
+    /// classes `exclude` dropped.
+    Nominate {
+        /// The Vessel.
+        vessel: ChronicleId,
+        /// The Seal.
+        seal: Option<Lsn>,
+        /// The classes dropped.
+        exclude: BTreeSet<PathClass>,
+    },
+    /// Purge `vessel` now.
+    Purge {
+        /// The Vessel.
+        vessel: ChronicleId,
+    },
+}
+
+impl Act {
+    /// The Vessel whose owner the act is handed to: the parent of a fork
+    /// or a promotion, else the Vessel named.
+    pub fn vessel(&self) -> ChronicleId {
+        match self {
+            Act::Fork { parent, .. } | Act::Promote { parent, .. } => *parent,
+            Act::Takeover { vessel, .. } | Act::Nominate { vessel, .. } | Act::Purge { vessel } => {
+                *vessel
+            }
+        }
+    }
+
+    /// Its request's name, for a log line.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Act::Fork { .. } => "Fork",
+            Act::Promote { .. } => "Promote",
+            Act::Takeover { .. } => "Takeover",
+            Act::Nominate { .. } => "Nominate",
+            Act::Purge { .. } => "Purge",
+        }
+    }
+
+    fn request(&self) -> Request {
+        match self.clone() {
+            Act::Fork { parent, at } => Request::Fork { parent, at },
+            Act::Promote { parent, child, at } => Request::Promote { parent, child, at },
+            Act::Takeover {
+                vessel,
+                holder,
+                epoch,
+            } => Request::Takeover {
+                vessel,
+                holder,
+                epoch,
+            },
+            Act::Nominate {
+                vessel,
+                seal,
+                exclude,
+            } => Request::Nominate {
+                vessel,
+                seal,
+                exclude,
+            },
+            Act::Purge { vessel } => Request::Purge { vessel },
+        }
+    }
+}
+
+/// What became of an [`Act`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Acted {
+    /// Done; `before`: the same act was recorded before this request,
+    /// and nothing was written.
+    Done {
+        /// See above.
+        before: bool,
+    },
+    /// A `Fork` is done: the child it made.
+    Forked {
+        /// The child.
+        child: ChronicleId,
+        /// Its subject, in its parent's namespace.
+        subject: String,
+        /// Its uid slot.
+        slot: u32,
+        /// The parent's Seal it was forked from.
+        seal: Lsn,
+    },
+    /// Not done, and why; nothing changed.
+    NotDone(String),
 }
 
 /// A reviewer's decision on one held proposal.
@@ -436,6 +572,44 @@ fn serve_conn(d: &dyn Decide, mut s: UnixStream, peer: Peer, max_frame: u32) {
                     false,
                 )
             }
+            Ok(Request::Fork { parent, at }) => {
+                (acted(d.act(&Act::Fork { parent, at }, peer)), false)
+            }
+            Ok(Request::Promote { parent, child, at }) => (
+                acted(d.act(&Act::Promote { parent, child, at }, peer)),
+                false,
+            ),
+            Ok(Request::Takeover {
+                vessel,
+                holder,
+                epoch,
+            }) => (
+                acted(d.act(
+                    &Act::Takeover {
+                        vessel,
+                        holder,
+                        epoch,
+                    },
+                    peer,
+                )),
+                false,
+            ),
+            Ok(Request::Nominate {
+                vessel,
+                seal,
+                exclude,
+            }) => (
+                acted(d.act(
+                    &Act::Nominate {
+                        vessel,
+                        seal,
+                        exclude,
+                    },
+                    peer,
+                )),
+                false,
+            ),
+            Ok(Request::Purge { vessel }) => (acted(d.act(&Act::Purge { vessel }, peer)), false),
         };
         if send(&mut s, &reply).is_err() || close {
             return;
@@ -451,6 +625,25 @@ fn ruled(op: u64, ruling: &Ruling, r: Result<Ruled, String>) -> Reply {
             Ruling::Resolve(..) => Reply::Resolved { op, before },
         },
         Ok(Ruled::Refused(why)) => Reply::Refused { op, why },
+        Err(e) => err(e),
+    }
+}
+
+fn acted(r: Result<Acted, String>) -> Reply {
+    match r {
+        Ok(Acted::Done { before }) => Reply::Done { before },
+        Ok(Acted::Forked {
+            child,
+            subject,
+            slot,
+            seal,
+        }) => Reply::Forked {
+            child,
+            subject,
+            slot,
+            seal,
+        },
+        Ok(Acted::NotDone(why)) => Reply::NotDone { why },
         Err(e) => err(e),
     }
 }
@@ -545,6 +738,39 @@ impl DeciderClient {
                 Ok(Ruled::Done { before })
             }
             (Reply::Refused { op: o, why }, _) if o == op => Ok(Ruled::Refused(why)),
+            (Reply::Error { message }, _) => Err(message),
+            (other, _) => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+
+    /// Ask for `act` (D116).  `Ok`: the Warden's answer ([`Acted`]);
+    /// `Err`: it could not answer now, or the socket failed: the same
+    /// request may be sent again.  A reply that is not the act's own (a
+    /// child for an act that forks nothing, say) is an error.
+    pub fn act(&mut self, act: &Act) -> Result<Acted, String> {
+        match (self.call(&act.request()).map_err(|e| e.to_string())?, act) {
+            (
+                Reply::Forked {
+                    child,
+                    subject,
+                    slot,
+                    seal,
+                },
+                Act::Fork { .. },
+            ) => Ok(Acted::Forked {
+                child,
+                subject,
+                slot,
+                seal,
+            }),
+            (
+                Reply::Done { before },
+                Act::Promote { .. }
+                | Act::Takeover { .. }
+                | Act::Nominate { .. }
+                | Act::Purge { .. },
+            ) => Ok(Acted::Done { before }),
+            (Reply::NotDone { why }, _) => Ok(Acted::NotDone(why)),
             (Reply::Error { message }, _) => Err(message),
             (other, _) => Err(format!("unexpected reply {other:?}")),
         }
@@ -1097,6 +1323,164 @@ mod tests {
         let mut c2 = DeciderClient::connect(&conf2.socket).unwrap();
         let e = c2.decide(vessel, 1, &Ruling::Approve).unwrap_err();
         assert!(e.contains("decides no proposals"), "{e}");
+    }
+
+    /// A Decide that keeps each act with its peer and answers by what it
+    /// is: a fork's child, a promotion done, a takeover done before, a
+    /// nomination not done, a purge it cannot answer now.
+    #[derive(Default)]
+    struct Actor(Mutex<Vec<(Act, Peer)>>);
+
+    impl Decide for Actor {
+        fn pending(&self) -> Result<Vec<PendingItem>, String> {
+            Ok(Vec::new())
+        }
+        fn verdict(&self, _: &VerdictRequest, _: Peer) -> Result<VerdictAnswer, String> {
+            Err("no verdicts here".into())
+        }
+        fn act(&self, act: &Act, peer: Peer) -> Result<Acted, String> {
+            lock(&self.0).push((act.clone(), peer));
+            match act {
+                Act::Fork { parent, .. } => Ok(Acted::Forked {
+                    child: ChronicleId::from_bytes([9; 16]),
+                    subject: format!("fork of {:02x}", parent.as_bytes()[0]),
+                    slot: 3,
+                    seal: Lsn::new(7),
+                }),
+                Act::Promote { .. } => Ok(Acted::Done { before: false }),
+                Act::Takeover { .. } => Ok(Acted::Done { before: true }),
+                Act::Nominate { .. } => Ok(Acted::NotDone("its entry names no verifier".into())),
+                Act::Purge { .. } => Err("its owner is busy: send it again".into()),
+            }
+        }
+    }
+
+    /// D116: each control request reaches the Warden as its act, with
+    /// every field and the kernel's word on the peer, and the Warden's
+    /// answer comes back as it is: a fork's child, done, done before, not
+    /// done with why, or (an Error) not answerable now; the connection
+    /// goes on after each.  The act names the Vessel whose owner it is
+    /// for.  A Warden that takes none says so, and one that answers an
+    /// act with another act's reply is not believed.
+    #[test]
+    fn control_requests_reach_the_warden_and_its_answer_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = DeciderConf {
+            socket: dir.path().join("d").join("decide.sock"),
+            max_frame_bytes: 64 * 1024,
+            max_connections: 8,
+        };
+        let d = Arc::new(Actor::default());
+        let _srv = DeciderServer::spawn(&conf, d.clone()).unwrap();
+        let mut c = DeciderClient::connect(&conf.socket).unwrap();
+        let (p, ch) = (
+            ChronicleId::from_bytes([5; 16]),
+            ChronicleId::from_bytes([6; 16]),
+        );
+        let acts = [
+            Act::Fork {
+                parent: p,
+                at: Some(Lsn::new(7)),
+            },
+            Act::Promote {
+                parent: p,
+                child: ch,
+                at: None,
+            },
+            Act::Takeover {
+                vessel: ch,
+                holder: 2,
+                epoch: 9,
+            },
+            Act::Nominate {
+                vessel: ch,
+                seal: Some(Lsn::new(4)),
+                exclude: [PathClass::Config].into(),
+            },
+            Act::Purge { vessel: ch },
+        ];
+        assert_eq!(
+            c.act(&acts[0]),
+            Ok(Acted::Forked {
+                child: ChronicleId::from_bytes([9; 16]),
+                subject: "fork of 05".into(),
+                slot: 3,
+                seal: Lsn::new(7),
+            })
+        );
+        assert_eq!(c.act(&acts[1]), Ok(Acted::Done { before: false }));
+        assert_eq!(c.act(&acts[2]), Ok(Acted::Done { before: true }));
+        assert_eq!(
+            c.act(&acts[3]),
+            Ok(Acted::NotDone("its entry names no verifier".into()))
+        );
+        let e = c.act(&acts[4]).unwrap_err();
+        assert!(e.contains("send it again"), "{e}");
+        assert_eq!(
+            c.act(&acts[1]),
+            Ok(Acted::Done { before: false }),
+            "the connection goes on"
+        );
+        let seen = lock(&d.0);
+        let asked: Vec<&Act> = seen.iter().map(|s| &s.0).collect();
+        assert_eq!(
+            asked,
+            [&acts[0], &acts[1], &acts[2], &acts[3], &acts[4], &acts[1]]
+        );
+        assert!(seen.iter().all(
+            |s| s.1.uid == rustix::process::getuid().as_raw() && s.1.pid == std::process::id()
+        ));
+        drop(seen);
+        assert_eq!(
+            acts.iter().map(Act::vessel).collect::<Vec<_>>(),
+            [p, p, ch, ch, ch],
+            "a fork and a promotion are their parent's"
+        );
+        assert_eq!(
+            acts.iter().map(Act::name).collect::<Vec<_>>(),
+            ["Fork", "Promote", "Takeover", "Nominate", "Purge"]
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let conf2 = DeciderConf {
+            socket: dir2.path().join("d").join("decide.sock"),
+            max_frame_bytes: 4096,
+            max_connections: 8,
+        };
+        let _srv2 = DeciderServer::spawn(&conf2, Arc::new(NoProposals)).unwrap();
+        let mut c2 = DeciderClient::connect(&conf2.socket).unwrap();
+        let e = c2.act(&acts[4]).unwrap_err();
+        assert!(e.contains("takes no control requests"), "{e}");
+
+        // A Warden that answers a promotion with a child.
+        struct Wrong;
+        impl Decide for Wrong {
+            fn pending(&self) -> Result<Vec<PendingItem>, String> {
+                Ok(Vec::new())
+            }
+            fn verdict(&self, _: &VerdictRequest, _: Peer) -> Result<VerdictAnswer, String> {
+                Err("no verdicts here".into())
+            }
+            fn act(&self, _: &Act, _: Peer) -> Result<Acted, String> {
+                Ok(Acted::Forked {
+                    child: ChronicleId::from_bytes([9; 16]),
+                    subject: "x".into(),
+                    slot: 1,
+                    seal: Lsn::new(1),
+                })
+            }
+        }
+        let dir3 = tempfile::tempdir().unwrap();
+        let conf3 = DeciderConf {
+            socket: dir3.path().join("d").join("decide.sock"),
+            max_frame_bytes: 4096,
+            max_connections: 8,
+        };
+        let _srv3 = DeciderServer::spawn(&conf3, Arc::new(Wrong)).unwrap();
+        let mut c3 = DeciderClient::connect(&conf3.socket).unwrap();
+        let e = c3.act(&acts[1]).unwrap_err();
+        assert!(e.contains("unexpected reply"), "{e}");
+        assert!(matches!(c3.act(&acts[0]), Ok(Acted::Forked { .. })));
     }
 
     /// R (a): Resolve reaches the Warden as a ruling with the answer, the
