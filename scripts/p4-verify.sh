@@ -66,6 +66,7 @@ NS=7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d
 COORD_PID=
 BLKD_PID=
 BG_WARDEN=             # a Warden a case runs in the background (case 13)
+BG_WARDEN2=            # a second one (case 16)
 PASS=0
 FAIL=0
 
@@ -96,9 +97,11 @@ PY
 cleanup() {
     local rc=$?
     set +e
-    if [[ -n "$BG_WARDEN" ]] && kill -0 "$BG_WARDEN" 2>/dev/null; then
-        kill -KILL "$BG_WARDEN"; wait "$BG_WARDEN" 2>/dev/null
-    fi
+    for w in "$BG_WARDEN" "$BG_WARDEN2"; do
+        if [[ -n "$w" ]] && kill -0 "$w" 2>/dev/null; then
+            kill -KILL "$w"; wait "$w" 2>/dev/null
+        fi
+    done
     for n in 1 2; do
         if [[ -d "$W/run$n/runc" ]]; then
             for c in $(runc --root "$W/run$n/runc" list -q 2>/dev/null); do
@@ -690,6 +693,140 @@ R=0
 "$BIN/taso-ctl" proposals sf --config "$W/s5-1.json" >"$W/out/14-s5.ask" 2>&1 || R=$?
 expect "a reviewer's request after it: exit 1" is "$R" 1
 expect "refused as fenced" is "$(grep -c 'another Warden holds it now (fenced' "$W/out/14-s5.ask" || true)" 1
+RC=0; wait "$BG_WARDEN" || RC=$?
+BG_WARDEN=
+expect "node 1: exit 0" is "$RC" 0
+
+# Step 6 of the Warden as a service: an operator's acts are requests on
+# the Warden's control socket (D116), done by the Vessel's owner.
+# ctl CASE NAME CONFIG ARGS...: one taso-ctl control command; its line to
+# $W/out/CASE.NAME, its exit status to R.
+ctl() {
+    local case=$1 name=$2 cfg=$3; shift 3
+    R=0
+    "$BIN/taso-ctl" "$@" --config "$cfg" >"$W/out/$case.$name" 2>"$W/out/$case.$name.err" || R=$?
+}
+# jget CASE NAME EXPR: a Python expression over the line (as d).
+jget() {
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$W/out/$1.$2" "$3" 2>/dev/null || echo "?"
+}
+
+say "15. control requests while cp runs: two forks, a third with no slot left, a nomination asked twice, a purge of a listed Vessel; then a Warden that lists the first fork runs it, and purges the second on request (predict: each fork names its child and slot and no agent is run for it; the third is not done; the nomination is done, then done before; the purge of cp is not done; the listed fork runs to exit 0; the unlisted fork is purged, cp is not while its fork lives)"
+vconf cp 'exit 0'
+config 1 "$W/s6-1.json" \
+    "$(vessel cp 25 "$(runtime_json 40 1000), \"forks\": {\"slots\": [26, 27]}")"
+env timeout 600 "$BIN/taso-wardend" "$W/s6-1.json" >"$W/out/15-s6-1.out" 2>"$W/out/15-s6-1.err" &
+BG_WARDEN=$!
+# cp runs, and has sealed and shipped a few turns (one a second): a fork
+# is made only from a shipped Seal.
+for _ in $(seq 300); do
+    grep -q '\] cp: dataset ' "$W/out/15-s6-1.err" 2>/dev/null && break
+    sleep 0.2
+done
+sleep 5
+ctl 15 fork1 "$W/s6-1.json" fork cp
+expect "the first fork: exit 0" is "$R" 0
+expect "it names its child in slot 26" is "$(jget 15 fork1 '(d["forked"]["subject"], d["forked"]["uid_slot"])')" "('cp-fork-26', 26)"
+F1=$(jget 15 fork1 'd["forked"]["child"]')
+ctl 15 fork2 "$W/s6-1.json" fork cp
+expect "asked again: a second child, in slot 27" is "$(jget 15 fork2 '(d["forked"]["subject"], d["forked"]["uid_slot"])')" "('cp-fork-27', 27)"
+F2=$(jget 15 fork2 'd["forked"]["child"]')
+ctl 15 fork3 "$W/s6-1.json" fork cp
+expect "a third: exit 1" is "$R" 1
+expect "not done: no fork slot left" is "$(grep -c '"not_done": *"no fork slot left' "$W/out/15.fork3" || true)" 1
+ctl 15 fork4 "$W/s6-1.json" fork cp --at 999999
+expect "a Seal that is not there: not done" is "$(grep -c '"not_done"' "$W/out/15.fork4" || true)" 1
+# The Seal the first fork was made from: shipped, and named, so that the
+# same nomination can be asked twice.
+S1=$(jget 15 fork1 'd["forked"]["seal"]')
+ctl 15 nom1 "$W/s6-1.json" nominate cp --seal "$S1" --exclude Scratch
+expect "a nomination: exit 0" is "$R" 0
+expect "done, not before" is "$(jget 15 nom1 '(d["done"], d["before"])')" "(True, False)"
+ctl 15 nom2 "$W/s6-1.json" nominate cp --seal "$S1" --exclude Scratch
+expect "asked again: done before" is "$(jget 15 nom2 '(d["done"], d["before"])')" "(True, True)"
+ctl 15 purge1 "$W/s6-1.json" purge cp
+expect "a purge of a listed Vessel: exit 1" is "$R" 1
+expect "not done: a source lists it" is "$(grep -c '"not_done": *"a source lists' "$W/out/15.purge1" || true)" 1
+RC=0; wait "$BG_WARDEN" || RC=$?
+BG_WARDEN=
+expect "node 1: exit 0" is "$RC" 0
+expect "the Warden logged each request with its peer" is "$(count 15-s6-1.err 'control request .* from uid 0 pid [0-9]*: ')" 7
+expect "no agent was run for a fork" is "$(count 15-s6-1.err '\] cp-fork-2[67]: ')" 0
+expect "cp finished Exit { code: 0 }" is "$(grep -c '^cp: .*Exit { code: 0 }' "$W/out/15-s6-1.out" || true)" 1
+# The first fork, listed: it runs like any Vessel.  The second, not listed:
+# purged on request.  cp, not listed now: not purged while a fork of it lives.
+vconf cp-fork-26 'exit 0'
+vconf q5 'exit 0'
+config 1 "$W/s6-1b.json" \
+    "$(vessel cp-fork-26 26 "$(runtime_json 1 50)")" \
+    "$(vessel q5 28 "$(runtime_json 25 1000)")"
+env timeout 600 "$BIN/taso-wardend" "$W/s6-1b.json" >"$W/out/15-s6-1b.out" 2>"$W/out/15-s6-1b.err" &
+BG_WARDEN=$!
+for _ in $(seq 300); do
+    grep -q '^cp-fork-26: ' "$W/out/15-s6-1b.out" 2>/dev/null && break
+    sleep 0.2
+done
+expect "the listed fork ran to Exit { code: 0 }" is "$(grep -c '^cp-fork-26: .*Exit { code: 0 }' "$W/out/15-s6-1b.out" || true)" 1
+CP=$(dataset_of 15-s6-1 cp); CP=${CP##*/v-}
+ctl 15 purge2 "$W/s6-1b.json" purge "$CP"
+expect "a purge of cp while its forks live: exit 1" is "$R" 1
+expect "not done: a fork of it lives here" is "$(grep -c '"not_done": *"a fork of it' "$W/out/15.purge2" || true)" 1
+ctl 15 purge3 "$W/s6-1b.json" purge "$F2"
+expect "a purge of the unlisted fork: exit 0" is "$R" 0
+expect "done" is "$(jget 15 purge3 'd["done"]')" "True"
+ctl 15 purge4 "$W/s6-1b.json" purge "$F2"
+expect "asked again: exit 1, nothing left to purge" is "$R" 1
+ctl 15 purge5 "$W/s6-1b.json" purge "$F1"
+expect "a purge of the listed fork: not done" is "$(grep -c '"not_done": *"a source lists' "$W/out/15.purge5" || true)" 1
+RC=0; wait "$BG_WARDEN" || RC=$?
+BG_WARDEN=
+expect "node 1: exit 0" is "$RC" 0
+
+say "16. tv is open and idle on node 1; node 2 lists it and is asked to take it over (predict: a claim that is not the holding is not done; the right one is done, and tv is held by node 2; asked again, done before; a Vessel node 2 does not list is not done)"
+vconf tv 'exit 0'
+vconf q6 'exit 0'
+vconf q7 'exit 0'
+config 1 "$W/s6-2a.json" \
+    "$(vessel tv 29 "$(runtime_json 1 50)")" \
+    "$(vessel q6 30 "$(runtime_json 45 1000)")"
+env timeout 600 "$BIN/taso-wardend" "$W/s6-2a.json" >"$W/out/16-s6-2a.out" 2>"$W/out/16-s6-2a.err" &
+BG_WARDEN=$!
+for _ in $(seq 300); do
+    grep -q '^tv: ' "$W/out/16-s6-2a.out" 2>/dev/null && break
+    sleep 0.2
+done
+TV=$(dataset_of 16-s6-2a tv); TV=${TV##*/v-}
+TH=""; TE=""
+read -r TH TE < <(owner_of 1 "$TV") || true
+expect "node 1 holds tv" is "$TH" 1
+# Node 2 lists tv (its start there is refused: node 1 holds it) and q7,
+# which keeps node 2's Warden running.
+config 2 "$W/s6-2b.json" \
+    "$(vessel tv 29 "$(runtime_json 1 50)")" \
+    "$(vessel q7 31 "$(runtime_json 30 1000)")"
+env timeout 600 "$BIN/taso-wardend" "$W/s6-2b.json" >"$W/out/16-s6-2b.out" 2>"$W/out/16-s6-2b.err" &
+BG_WARDEN2=$!
+for _ in $(seq 300); do
+    grep -q '\] q7: dataset ' "$W/out/16-s6-2b.err" 2>/dev/null && break
+    sleep 0.2
+done
+sleep 2
+ctl 16 take0 "$W/s6-2b.json" takeover tv --holder "${TH:-0}" --epoch $(( ${TE:-0} + 7 ))
+expect "a claim that is not the holding: exit 1" is "$R" 1
+expect "not done" is "$(grep -c '"not_done"' "$W/out/16.take0" || true)" 1
+read -r H2 _ < <(owner_of 1 "$TV") || true
+expect "node 1 still holds tv" is "${H2:-}" 1
+ctl 16 take1 "$W/s6-2b.json" takeover tv --holder "${TH:-0}" --epoch "${TE:-0}"
+expect "the holding as read: exit 0" is "$R" 0
+expect "done, not before" is "$(jget 16 take1 '(d["done"], d["before"])')" "(True, False)"
+read -r H2 _ < <(owner_of 2 "$TV") || true
+expect "node 2 holds tv" is "${H2:-}" 2
+ctl 16 take2 "$W/s6-2b.json" takeover tv --holder "${TH:-0}" --epoch "${TE:-0}"
+expect "asked again: done before" is "$(jget 16 take2 '(d["done"], d["before"])')" "(True, True)"
+ctl 16 take3 "$W/s6-2b.json" takeover "$CP" --holder 1 --epoch 1
+expect "a Vessel node 2 does not list: not done" is "$(grep -c '"not_done": *"no source lists' "$W/out/16.take3" || true)" 1
+RC=0; wait "$BG_WARDEN2" || RC=$?
+BG_WARDEN2=
 RC=0; wait "$BG_WARDEN" || RC=$?
 BG_WARDEN=
 expect "node 1: exit 0" is "$RC" 0
