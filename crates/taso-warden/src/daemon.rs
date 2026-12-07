@@ -177,6 +177,7 @@ use crate::blk::{BlkLayers, BlkPool, BlkSend};
 use crate::chronicle::Layers;
 use crate::chronicle::{Claim, LayerError, Recovery};
 use crate::coordinator::{Coord, CoordError};
+use crate::decidesrv::{Act, Acted};
 use crate::effects::{Effects, Mode};
 use crate::field::{
     answer_sender, serve_vessel, AfterSeal, Branches, FieldSocket, SenderRequest, SenderService,
@@ -2243,6 +2244,8 @@ impl crate::field::Nominations<BlkLayers> for NodeNominations<'_, '_, '_> {
 /// requests its owner was asked for this Vessel while it runs (D74, D115).
 struct NodeTick<'n, 's, 'e, 'j> {
     node: &'n Node,
+    /// The running Vessel's entry.
+    vc: &'n VesselConf,
     verif: &'n std::cell::RefCell<Verifications<'s, 'e>>,
     jobs: &'n Jobs<'j, WardenHold>,
 }
@@ -2253,7 +2256,7 @@ impl crate::field::Tick<BlkLayers> for NodeTick<'_, '_, '_, '_> {
         while let Some((job, done)) = self.jobs.try_next() {
             let look = job.may_leave_attempts();
             match effects.as_deref_mut() {
-                Some(fx) => self.node.do_job(vessel, fx, job),
+                Some(fx) => self.node.do_job(vessel, fx, Some(self.vc), job),
                 // Every session of the Warden's has the open Vessel's
                 // engine: a job is never dropped unanswered for want of
                 // one.
@@ -2269,9 +2272,9 @@ impl crate::field::Tick<BlkLayers> for NodeTick<'_, '_, '_, '_> {
     }
 }
 
-/// What a Vessel's owner is asked (D115): by the decider socket (D74), the
-/// verifiers' waiting list (N5a), the TTL pass (§6.7) and the Vessel's
-/// sender (its socket).  The owner
+/// What a Vessel's owner is asked (D115): by the decider socket (D74; its
+/// control requests, D116), the verifiers' waiting list (N5a), the TTL
+/// pass (§6.7) and the Vessel's sender (its socket).  The owner
 /// answers that the job was done, or why it was not handed to the Vessel;
 /// what the job found goes to the sender it carries.
 pub(crate) enum Job {
@@ -2307,13 +2310,19 @@ pub(crate) enum Job {
     /// waits for its sender's answer, is opened so that its sender is
     /// served (S5-b (a); [`Node::reopen_waiting_forks`]).
     Wake,
+    /// An operator's control request (D116; step 6 of the Warden as a
+    /// service), for the Vessel the act names ([`Act::vessel`]).
+    Act(Act, Peer, std::sync::mpsc::Sender<Result<Acted, String>>),
 }
 
 impl Job {
     /// Whether the Vessel's attempts are worth a look after it: a verdict
     /// closes or sanctions a Candidate, the waiting list has one to start.
     fn may_leave_attempts(&self) -> bool {
-        matches!(self, Job::Verdict(..) | Job::Attempts(..))
+        matches!(
+            self,
+            Job::Verdict(..) | Job::Attempts(..) | Job::Act(Act::Nominate { .. }, ..)
+        )
     }
 }
 
@@ -2477,6 +2486,91 @@ impl crate::decidesrv::Decide for NodeDecider {
                 SESSION_WAIT.as_secs()
             )),
             Err(NotAsked::Refused(why)) => Err(why),
+        }
+    }
+
+    /// D116.  The act is handed to the owner of the Vessel it names (a
+    /// fork's or a promotion's parent, else the Vessel) and done there, by
+    /// the rules the act has always had.  What can be said before any
+    /// owner is asked is said here: a `Purge` of a Vessel a source lists
+    /// is not done (S6-d (a), 2026-12-04: the list says it should run,
+    /// and a purge cannot be undone); a `Takeover` needs the Vessel
+    /// listed (its entry gives the uid slot its files are restored with),
+    /// and one of a Vessel this Warden holds already is done before.  An
+    /// owner that does not come to it in time may still take it: the same
+    /// request, sent again, is answered as the act answers a repeat.
+    fn act(&self, act: &Act, peer: Peer) -> Result<Acted, String> {
+        let node = &self.0;
+        let id = act.vessel();
+        let said = |r: Result<Acted, String>| {
+            node.log_act(id, act, peer, &r);
+            r
+        };
+        let entry = node.entry_of(id);
+        match act {
+            Act::Purge { .. } => {
+                if let Some(vc) = &entry {
+                    return said(Ok(Acted::NotDone(format!(
+                        "a source lists {:?} (Vessel {}) on this Warden: take it off the list first; a purge cannot be undone",
+                        vc.subject,
+                        id_hex(id)
+                    ))));
+                }
+            }
+            Act::Takeover { .. } => {
+                if entry.is_none() {
+                    return said(Ok(Acted::NotDone(format!(
+                        "no source lists Vessel {} on this Warden: list it first (its entry gives the uid slot its files are restored with), then take it over",
+                        id_hex(id)
+                    ))));
+                }
+                match node.coord.ownership(id) {
+                    Ok(o) if o.holder == node.config.warden => {
+                        return said(Ok(Acted::Done { before: true }))
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        return said(Err(format!(
+                            "Vessel {}: who holds it could not be asked ({e}): send the same request again",
+                            id_hex(id)
+                        )))
+                    }
+                }
+            }
+            Act::Fork { .. } | Act::Promote { .. } | Act::Nominate { .. } => {}
+        }
+        // A takeover is an opening with a claim: a fenced owner of an
+        // earlier holding gives way to a new one, as for a run.
+        let owner = match (act, &entry) {
+            (Act::Takeover { .. }, Some(vc)) => node.owner_of(id, Some(vc)),
+            _ => node.owner_of(id, None),
+        };
+        let owner = match owner {
+            Ok(o) => o,
+            Err(e) => return said(Err(e)),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        match owner.ask_within(Job::Act(act.clone(), peer, tx), SESSION_WAIT) {
+            // Said by the owner, where it was done.
+            Ok(Some(Ok(()))) => rx
+                .recv()
+                .map_err(|_| format!("Vessel {}: the request was not answered", id_hex(id)))?,
+            // Not opened here, fenced, or not known to be held: nothing
+            // was done.  A takeover or a purge that its opening refused
+            // is not done, and the reason is the opening's.
+            Ok(Some(Err(why))) => said(match act {
+                Act::Takeover { .. } | Act::Purge { .. } => Ok(Acted::NotDone(why)),
+                _ => Err(why),
+            }),
+            Ok(None) => said(Err(format!(
+                "Vessel {}: its owner has ended: send the same request again",
+                id_hex(id)
+            ))),
+            Err(owner::TimedOut) => said(Err(format!(
+                "Vessel {} has not answered within {}s; it may still take the request: send the same request again",
+                id_hex(id),
+                SESSION_WAIT.as_secs()
+            ))),
         }
     }
 }
@@ -3221,46 +3315,11 @@ fn free_fork_slot(
 
 impl Branches<BlkLayers> for NodeBranches<'_> {
     fn fork(&mut self, vessel: &Vessel<BlkLayers>, at: SealAt) -> Result<(String, u64), String> {
-        let Some(forks) = &self.vc.forks else {
-            return Err(format!(
-                "{:?} may not fork: its entry gives no uid slots for forks",
-                self.vc.subject
-            ));
-        };
-        let host = self.node.host();
-        let slot = free_fork_slot(self.node, self.vc, &forks.slots, |id| {
-            host.is_born(id).map_err(|e| e.to_string())
-        })?;
-        let Some(slot) = slot else {
-            return Err(format!(
-                "no fork slot left: all {} of {:?}'s are taken",
-                forks.slots.len(),
-                self.vc.subject
-            ));
-        };
-        let name = ForksConf::child_name(&self.vc.subject, slot);
-        let rt = &self.node.config.runtime;
-        // Only from a shipped Seal (C3): a child of a Seal only this node
-        // holds could be reborn nowhere once the node is lost.  "last" is
-        // fixed here to the Seal checked.
-        let seal = host
-            .shipped_seal(vessel.id(), at)
-            .map_err(|e| format!("fork of {:?} at {at:?}: {e}", self.vc.subject))?;
-        let child = {
-            let _t = crate::timing::span("fork.total");
-            host.fork_from_log(vessel.id(), SealAt::At(seal.lsn), name.as_bytes())
-                .map_err(|e| format!("fork of {:?} at {at:?}: {e}", self.vc.subject))?
-        };
-        let seal = child
-            .lineage()
-            .origin
-            .parent()
-            .map(|p| p.seal)
-            .ok_or_else(|| format!("the fork {name:?} has no parent in its Lineage"))?;
-        drop(child);
-        let entry = ForksConf::child(self.vc, slot, seal);
-        let slot_text = entry.slot_text(rt);
-        self.node.requested.add(entry);
+        let (made, seal) = self.node.make_fork(self.vc, vessel, at)?;
+        let name = made.subject.clone();
+        let slot_text = made.slot_text(&self.node.config.runtime);
+        // Run once, in this life of the Warden: its agent's own fork.
+        self.node.requested.add(made);
         self.node.log(
             self.vc,
             format_args!(
@@ -3872,6 +3931,29 @@ struct Recovered {
     /// first effect.
     unpublished: Option<(Position, String)>,
     settled: Settled,
+}
+
+/// What [`Node::purge_open`] did, in the words its log line has always
+/// had.
+enum PurgeOut {
+    /// Purged: how it ended.
+    Purged(String),
+    /// Not purged, nothing of it gone: why (a live fork, a blocker).
+    NotPurged(String),
+    /// It stopped on the way: why.  Running it again continues.
+    Stopped(String),
+}
+
+impl PurgeOut {
+    /// The TTL pass's log line for it.
+    fn line(&self) -> String {
+        match self {
+            PurgeOut::Purged(out) => format!("purge: {out}"),
+            PurgeOut::NotPurged(why) if why.starts_with("purge: ") => why.clone(),
+            PurgeOut::NotPurged(why) => format!("purge: {why}"),
+            PurgeOut::Stopped(e) => format!("purge: stopped: {e}"),
+        }
+    }
 }
 
 /// Who opens a Vessel, where it changes the opening: only the TTL pass may
@@ -4548,6 +4630,199 @@ impl Node {
         Ok(owner)
     }
 
+    /// The entry a source lists Vessel `id` with, if one does: the one its
+    /// owner was given at a run, else the node's own config's.
+    fn entry_of(&self, id: ChronicleId) -> Option<VesselConf> {
+        if let Some(e) = self.owners().get(id.as_bytes()) {
+            if let Some(vc) = e.listed.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+                return Some(vc);
+            }
+        }
+        self.config.vessels.iter().find(|vc| vc.id() == id).cloned()
+    }
+
+    /// Fork a child of `vessel`, whose entry is `vc`, from its shipped
+    /// Seal `at`, in the first free of its entry's fork slots: for its
+    /// agent ([`NodeBranches`]) and for an operator ([`Act::Fork`]) alike.
+    /// Returns the child's entry (its subject and uid slot) and the Seal
+    /// it was forked from.  `Err`: why not, for the one who asked;
+    /// nothing was made.
+    fn make_fork(
+        &self,
+        vc: &VesselConf,
+        vessel: &Vessel<BlkLayers>,
+        at: SealAt,
+    ) -> Result<(VesselConf, Lsn), String> {
+        let Some(forks) = &vc.forks else {
+            return Err(format!(
+                "{:?} may not fork: its entry gives no uid slots for forks",
+                vc.subject
+            ));
+        };
+        let host = self.host();
+        let slot = free_fork_slot(self, vc, &forks.slots, |id| {
+            host.is_born(id).map_err(|e| e.to_string())
+        })?;
+        let Some(slot) = slot else {
+            return Err(format!(
+                "no fork slot left: all {} of {:?}'s are taken",
+                forks.slots.len(),
+                vc.subject
+            ));
+        };
+        let name = ForksConf::child_name(&vc.subject, slot);
+        // Only from a shipped Seal (C3): a child of a Seal only this node
+        // holds could be reborn nowhere once the node is lost.  "last" is
+        // fixed here to the Seal checked.
+        let seal = host
+            .shipped_seal(vessel.id(), at)
+            .map_err(|e| format!("fork of {:?} at {at:?}: {e}", vc.subject))?;
+        let child = {
+            let _t = crate::timing::span("fork.total");
+            host.fork_from_log(vessel.id(), SealAt::At(seal.lsn), name.as_bytes())
+                .map_err(|e| format!("fork of {:?} at {at:?}: {e}", vc.subject))?
+        };
+        let seal = child
+            .lineage()
+            .origin
+            .parent()
+            .map(|p| p.seal)
+            .ok_or_else(|| format!("the fork {name:?} has no parent in its Lineage"))?;
+        drop(child);
+        Ok((ForksConf::child(vc, slot, seal), seal))
+    }
+
+    /// Do `act` on `vessel`, which is open on its owner's thread, with
+    /// its `entry` if a source lists it (D116).  `Takeover` and `Purge`
+    /// of a Vessel not yet open are done by its opening
+    /// ([`WardenHold::open`], [`WardenHold::serve`]); here they find it
+    /// open.
+    fn do_act(
+        &self,
+        vessel: &mut Vessel<BlkLayers>,
+        entry: Option<&VesselConf>,
+        act: &Act,
+    ) -> Result<Acted, String> {
+        let unlisted = |what: &str| {
+            Ok(Acted::NotDone(format!(
+                "no source lists Vessel {} on this Warden, and {what}",
+                id_hex(vessel.id())
+            )))
+        };
+        match act {
+            Act::Fork { at, .. } => {
+                let Some(vc) = entry else {
+                    return unlisted(
+                        "a fork is made in one of the uid slots its parent's entry gives for forks",
+                    );
+                };
+                let at = at.map_or(SealAt::Last, SealAt::At);
+                // Made, and not put on the Warden's own list of forks to
+                // run: its agent runs when a source lists it (S6-b (a)).
+                Ok(match self.make_fork(vc, vessel, at) {
+                    Ok((child, seal)) => Acted::Forked {
+                        child: child.id(),
+                        slot: child.uid_slot,
+                        seal,
+                        subject: child.subject,
+                    },
+                    Err(why) => Acted::NotDone(why),
+                })
+            }
+            Act::Nominate { seal, exclude, .. } => {
+                let Some(vc) = entry else {
+                    return unlisted("a nomination is verified by the verifier its entry names");
+                };
+                let before = vessel.tail();
+                match self.nominate(vc, vessel, *seal, exclude.clone(), NominatedBy::Config) {
+                    NominateResult::Nominated { .. } => {
+                        // A Vessel no agent runs is looked at by the
+                        // waiting list; a running one by its run.
+                        self.verifiers.add(*vessel.id().as_bytes(), Instant::now());
+                        Ok(Acted::Done {
+                            before: vessel.tail() == before,
+                        })
+                    }
+                    NominateResult::Pending { candidate } => Err(format!(
+                        "the nomination of Candidate {candidate} was sent and its answer did not come: send the same request again"
+                    )),
+                    NominateResult::Refused { reason } => Ok(Acted::NotDone(reason)),
+                    NominateResult::Retry { why } => Err(why),
+                    NominateResult::NoVerifier => Ok(Acted::NotDone(format!(
+                        "{:?}'s entry names no verifier (or this Warden's config has no sanction section): nothing could verify the Candidate",
+                        vc.subject
+                    ))),
+                }
+            }
+            // It is open here: this Warden holds it.
+            Act::Takeover { .. } => Ok(Acted::Done { before: true }),
+            Act::Purge { .. } => Ok(Acted::NotDone(format!(
+                "Vessel {} is running: a Vessel is purged only once no source lists it",
+                id_hex(vessel.id())
+            ))),
+            Act::Promote { .. } => Ok(Acted::NotDone(
+                "this Warden does not take Promote as a control request yet".into(),
+            )),
+        }
+    }
+
+    /// One line in the Warden's log for an operator's act and what became
+    /// of it, with the kernel's word on who asked, as for a reviewer's
+    /// decision.
+    fn log_act(&self, id: ChronicleId, act: &Act, peer: Peer, r: &Result<Acted, String>) {
+        let what = match act {
+            Act::Fork { at, .. } => format!(
+                "Fork at {}",
+                at.map_or("its newest Seal".to_string(), |l| format!(
+                    "Seal lsn {}",
+                    l.get()
+                ))
+            ),
+            Act::Promote { child, at, .. } => format!(
+                "Promote of {} at {}",
+                id_hex(*child),
+                at.map_or("its newest Seal".to_string(), |l| format!(
+                    "Seal lsn {}",
+                    l.get()
+                ))
+            ),
+            Act::Takeover { holder, epoch, .. } => {
+                format!("Takeover from Warden {holder} at epoch {epoch}")
+            }
+            Act::Nominate { seal, exclude, .. } => format!(
+                "Nominate of {}, {} class(es) dropped",
+                seal.map_or("its newest Seal".to_string(), |l| format!(
+                    "Seal lsn {}",
+                    l.get()
+                )),
+                exclude.len()
+            ),
+            Act::Purge { .. } => "Purge".to_string(),
+        };
+        eprintln!(
+            "taso-wardend[{}] {}: control request {what} from uid {} pid {}: {}",
+            self.config.warden.get(),
+            id_hex(id),
+            peer.uid,
+            peer.pid,
+            match r {
+                Ok(Acted::Done { before: false }) => "done".to_string(),
+                Ok(Acted::Done { before: true }) => "done before".to_string(),
+                Ok(Acted::Forked {
+                    subject,
+                    slot,
+                    seal,
+                    ..
+                }) => format!(
+                    "forked {subject:?} (uid slot {slot}) at Seal lsn {}; its agent runs when a source lists it",
+                    seal.get()
+                ),
+                Ok(Acted::NotDone(why)) => format!("not done: {why}"),
+                Err(e) => format!("failed: {e}"),
+            }
+        );
+    }
+
     /// Bind and serve the sender's socket of Vessel `id`, which its owner
     /// is opening (C5: the Warden's own, never mounted into the Vessel; one
     /// per Vessel, so its path says whose; step 5 of the Warden as a
@@ -4920,38 +5195,36 @@ impl Node {
     /// its committed purge (§6.7).  Whether a fork of it lives here is
     /// looked at again now, on the owner's thread: the pass looked before
     /// it asked, and a fork may have been born since.
-    fn purge_open(&self, open: &mut OpenVessel) {
+    fn purge_open(&self, open: &mut OpenVessel) -> PurgeOut {
         let id = open.vessel.id();
-        let label = id_hex(id);
-        let log = |m: String| eprintln!("taso-wardend[{}] {label}: {m}", self.config.warden.get());
         match self
             .local_vessels()
             .and_then(|vessels| self.live_fork_of(id, &vessels))
         {
             Ok(None) => {}
-            Ok(Some(child)) => return log(live_fork_line(child)),
-            Err(e) => return log(format!("purge: not checked for forks: {e}")),
+            Ok(Some(child)) => return PurgeOut::NotPurged(live_fork_line(child)),
+            Err(e) => return PurgeOut::Stopped(format!("not checked for forks: {e}")),
         }
         let packs = match self.packs(id) {
             Ok(p) => p,
-            Err(e) => return log(format!("purge: {e}")),
+            Err(e) => return PurgeOut::Stopped(e.to_string()),
         };
         match self.purger().purge(&self.storage, &mut open.vessel, &packs) {
-            Ok(crate::purge::Purged::Blocked(b)) => log(format!(
-                "purge: blocked by {b:?}; nothing recorded; checked again at the next pass"
+            Ok(crate::purge::Purged::Blocked(b)) => PurgeOut::NotPurged(format!(
+                "blocked by {b:?}; nothing recorded; checked again at the next pass"
             )),
             // Still live: nothing of it is gone.
-            Ok(out @ crate::purge::Purged::Refused(_)) => log(format!("purge: {out:?}")),
+            Ok(out @ crate::purge::Purged::Refused(_)) => PurgeOut::NotPurged(format!("{out:?}")),
             // Purged, or stopped on the way: this open Vessel is not used
             // again (a committed purge is finished by the next pass's
             // opening).
             Ok(out) => {
                 open.spent = true;
-                log(format!("purge: {out:?}"))
+                PurgeOut::Purged(format!("{out:?}"))
             }
             Err(e) => {
                 open.spent = true;
-                log(format!("purge: stopped: {e}"))
+                PurgeOut::Stopped(e.to_string())
             }
         }
     }
@@ -5143,7 +5416,13 @@ impl Node {
     /// here only while it runs, or while its run or an attempt of its
     /// owner's is still ending: the answer is that its session has it (on a
     /// Vessel no agent runs its owner does them itself, [`WardenHold`]).
-    fn do_job(&self, vessel: &mut Vessel<BlkLayers>, effects: &mut Effects, job: Job) {
+    fn do_job(
+        &self,
+        vessel: &mut Vessel<BlkLayers>,
+        effects: &mut Effects,
+        entry: Option<&VesselConf>,
+        job: Job,
+    ) {
         match job {
             Job::Decide(op, ruling, peer, tx) => {
                 use crate::decidesrv::{Ruled, Ruling};
@@ -5211,6 +5490,11 @@ impl Node {
             }
             // It is open: that was all.
             Job::Wake => {}
+            Job::Act(act, peer, tx) => {
+                let r = self.do_act(vessel, entry, &act);
+                self.log_act(vessel.id(), &act, peer, &r);
+                let _ = tx.send(r);
+            }
             Job::Verdict(req, peer, tx) => {
                 let r = self
                     .packs(vessel.id())
@@ -6729,6 +7013,7 @@ impl Node {
                 };
                 let mut ticker = NodeTick {
                     node: self,
+                    vc,
                     verif: &verif,
                     jobs,
                 };
@@ -6802,7 +7087,7 @@ impl Node {
                 while verif.step(&mut *vessel) {
                     if let Some((job, done)) = jobs.next_within(ATTEMPT_STEP) {
                         let look = job.may_leave_attempts();
-                        self.do_job(&mut *vessel, &mut *effects, job);
+                        self.do_job(&mut *vessel, &mut *effects, Some(vc), job);
                         done.send(Ok(()));
                         if look {
                             verif.want();
@@ -7000,9 +7285,27 @@ impl Hold for WardenHold {
                     node.open_and_recover(self.id, Some(&vc), &Who::Entry(&vc), Opener::Other)?;
                 (Some(span), o)
             }
+            // A takeover by request (D116): the one opening step with the
+            // claim the operator read, as a start with `takeover` in its
+            // entry was.
+            Opening::Ask(Job::Act(Act::Takeover { holder, epoch, .. }, ..)) => {
+                let mut vc = self.entry().ok_or_else(|| {
+                    DaemonError::Refused("a takeover of a Vessel no entry lists".into())
+                })?;
+                vc.effective(&node.config.runtime, &node.config.quiescence)
+                    .map_err(DaemonError::Runtime)?;
+                vc.takeover = Some(TakeOver {
+                    holder: WardenId::new(*holder),
+                    epoch: Epoch::new(*epoch),
+                });
+                let o =
+                    node.open_and_recover(self.id, Some(&vc), &Who::Entry(&vc), Opener::Other)?;
+                (None, o)
+            }
             Opening::Ask(job) => {
                 // The waiting list names a Vessel as its run does.
                 let (label, opener) = match job {
+                    Job::Act(Act::Purge { .. }, ..) => (id_hex(self.id), Opener::FinishPurge),
                     Job::Attempts(..) => (node.subject_or_id(self.id), Opener::Other),
                     Job::Purge => (id_hex(self.id), Opener::FinishPurge),
                     _ => (id_hex(self.id), Opener::Other),
@@ -7101,7 +7404,39 @@ impl Hold for WardenHold {
                 id_hex(self.id),
                 "purge: its verifier runs: checked again at the next pass",
             ),
-            Job::Purge => node.purge_open(open),
+            Job::Purge => {
+                let out = node.purge_open(open);
+                say(id_hex(self.id), &out.line());
+            }
+            // An operator's purge (D116): now, whatever its TTL, by the
+            // same steps and blockers.
+            Job::Act(act @ Act::Purge { .. }, peer, tx) => {
+                let r = if open.attempting {
+                    Ok(Acted::NotDone(
+                        "its verifier runs: purge it once the attempt has ended".into(),
+                    ))
+                } else {
+                    match node.purge_open(open) {
+                        PurgeOut::Purged(_) => Ok(Acted::Done { before: false }),
+                        // The pass's words, without what is the pass's.
+                        PurgeOut::NotPurged(why) => Ok(Acted::NotDone(
+                            why.trim_start_matches("purge: ")
+                                .replace("; checked again at the next pass", ""),
+                        )),
+                        PurgeOut::Stopped(e) => Err(format!(
+                            "the purge stopped ({e}); nothing it did is undone: send the same request again"
+                        )),
+                    }
+                };
+                node.log_act(self.id, &act, peer, &r);
+                let _ = tx.send(r);
+            }
+            // The opening above took it over.
+            Job::Act(act @ Act::Takeover { .. }, peer, tx) if opened_now => {
+                let r = Ok(Acted::Done { before: false });
+                node.log_act(self.id, &act, peer, &r);
+                let _ = tx.send(r);
+            }
             job => {
                 if opened_now {
                     say(
@@ -7110,12 +7445,14 @@ impl Hold for WardenHold {
                             Job::Proposals(_) => "opened here for a reviewer's list (4a)",
                             Job::Wake => "opened here for its sender: a released action still waits for its outcome (S5-b)",
                             Job::Sender(..) => "opened here for its sender",
+                            Job::Act(..) => "opened here for a control request (D116)",
                             _ => "opened here for the decider (D74)",
                         },
                     );
                 }
                 let look = job.may_leave_attempts();
-                node.do_job(&mut open.vessel, &mut open.effects, job);
+                let entry = self.entry();
+                node.do_job(&mut open.vessel, &mut open.effects, entry.as_ref(), job);
                 open.look_again |= look && open.attempting;
             }
         }
