@@ -124,6 +124,36 @@
 //! `{"vessel", "op", "resolved": "<answer>", "before"}`, or `refused` or
 //! `error` as for `deny`.
 //!
+//! # `fork`, `takeover`, `nominate`, `purge`
+//!
+//! An operator's act on one Vessel, asked of the Warden over its control
+//! socket (spec D116) and done by the Vessel's owner, by the rules the
+//! act has always had.  Which Vessels run is not asked here: the sources
+//! say that.
+//!
+//! - `fork <parent> [--at LSN]`: a child of the parent's shipped Seal
+//!   (left out: its newest Seal), in the first free of the uid slots the
+//!   parent's entry gives for forks.  The child is made and holds its
+//!   effects; its agent runs when a source lists it, under the subject and
+//!   uid slot the answer gives.  Asked again, it makes another child.
+//! - `takeover <vessel> --holder N --epoch N`: this Warden takes the
+//!   Vessel over from exactly that holding (`status` and a refused start
+//!   name it).  The Vessel must be listed here.
+//! - `nominate <vessel> [--seal LSN] [--exclude CLASS]...`: the Seal (left
+//!   out: the newest) becomes a Candidate, for the verifier the Vessel's
+//!   entry names.  A class is written as in a Vessel's entry (`Config`,
+//!   `Secret`, ...).
+//! - `purge <vessel>`: purged now, whatever its TTL, by the TTL pass's
+//!   steps and blockers.  Refused for a Vessel a source lists: a purge
+//!   cannot be undone.
+//!
+//! One JSON line: `{"vessel", "done": true, "before"}` (`before`: it was
+//! done before this request, nothing was written);
+//! `{"vessel", "forked": {"child", "subject", "uid_slot", "seal"}}`;
+//! `{"vessel", "not_done": "<why>"}` (nothing changed); or
+//! `{"vessel", "error": "<why>"}` (the Warden could not answer now: the
+//! same command may be run again).
+//!
 //! # `block-log pair`
 //!
 //! The node's operator pairs the Warden with the block log its config
@@ -138,10 +168,12 @@
 //!
 //! 0 done (`explain`: every check held; `status`: the block log answers;
 //! `proposals`: the Warden answered; `approve`, `deny`, `resolve`: taken, now or
-//! before; `block-log pair`: paired, now or before);
+//! before; `fork`, `takeover`, `nominate`, `purge`: done, now or before;
+//! `block-log pair`: paired, now or before);
 //! 1 it could not be done (`explain`: no such id, the coordinator or the
 //! store unreachable; `status`: the block log does not answer; `init`,
-//! `demo`: a write failed; `proposals`, `approve`, `deny`, `resolve`: the Warden
+//! `demo`: a write failed; `proposals`, `approve`, `deny`, `resolve`, `fork`,
+//! `takeover`, `nominate`, `purge`: the Warden
 //! does not answer, cannot answer for that Vessel, or refused: its line
 //! says which and why; `block-log pair`: the block log does not answer,
 //! has another id, or the pairing could not be written); 2 a bad command line or configuration (`demo`:
@@ -166,6 +198,10 @@ const USAGE: &str = "usage: taso-ctl init [--data DIR] [--size-gib N] [--rootfs 
        taso-ctl approve <vessel> <op> [--config PATH]
        taso-ctl deny <vessel> <op> [reason...] [--config PATH]
        taso-ctl resolve <vessel> <op> applied|not-applied|unknown <reason...> [--config PATH]
+       taso-ctl fork <parent> [--at LSN] [--config PATH]
+       taso-ctl takeover <vessel> --holder N --epoch N [--config PATH]
+       taso-ctl nominate <vessel> [--seal LSN] [--exclude CLASS]... [--config PATH]
+       taso-ctl purge <vessel> [--config PATH]
        taso-ctl block-log pair --id <log id> [--config PATH]
        taso-ctl <warden-config> explain <vessel or template id (32 hex) | candidate id (64 hex)>";
 
@@ -220,6 +256,7 @@ fn main() -> ExitCode {
         Some("approve") => decide(&args[1..], true),
         Some("deny") => decide(&args[1..], false),
         Some("resolve") => resolve(&args[1..]),
+        Some(c @ ("fork" | "takeover" | "nominate" | "purge")) => control(c, &args[1..]),
         Some("block-log") if args.get(1).map(String::as_str) == Some("pair") => {
             block_log_pair(&args[2..])
         }
@@ -1188,6 +1225,150 @@ fn decision_json(
     (j, taken)
 }
 
+/// The act a control command asks for: `<vessel>` and the command's own
+/// flags, each at most once (`--exclude` any number of times, a class
+/// each).  `vessel` turns the Vessel's argument into its id.
+fn act_of(
+    cmd: &str,
+    rest: &[&str],
+    vessel: &dyn Fn(&str) -> Result<taso_core::envelope::ChronicleId, String>,
+) -> Result<taso_warden::decidesrv::Act, String> {
+    use taso_core::envelope::Lsn;
+    use taso_warden::decidesrv::Act;
+    let allowed: &[&str] = match cmd {
+        "fork" => &["--at"],
+        "takeover" => &["--holder", "--epoch"],
+        "nominate" => &["--seal", "--exclude"],
+        _ => &[],
+    };
+    let mut name = None;
+    let mut flags: Vec<(&str, &str)> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(&a) = it.next() {
+        if a.starts_with("--") {
+            if !allowed.contains(&a) {
+                return Err(format!("{cmd} takes no {a}"));
+            }
+            let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+            if a != "--exclude" && flags.iter().any(|(f, _)| *f == a) {
+                return Err(format!("{a} is given twice"));
+            }
+            flags.push((a, v));
+        } else if name.replace(a).is_some() {
+            return Err(format!("{cmd} takes one Vessel"));
+        }
+    }
+    let name = name.ok_or("a Vessel is needed: its subject, a fork's name or its id")?;
+    let id = vessel(name)?;
+    let number = |flag: &str| -> Result<Option<u64>, String> {
+        flags
+            .iter()
+            .find(|(f, _)| *f == flag)
+            .map(|(_, v)| {
+                v.parse::<u64>()
+                    .map_err(|_| format!("{flag} {v:?} is not a number"))
+            })
+            .transpose()
+    };
+    Ok(match cmd {
+        "fork" => Act::Fork {
+            parent: id,
+            at: number("--at")?.map(Lsn::new),
+        },
+        "takeover" => Act::Takeover {
+            vessel: id,
+            holder: number("--holder")?
+                .ok_or("--holder is needed: the Warden that holds the Vessel now")?,
+            epoch: number("--epoch")?.ok_or("--epoch is needed: that holding's epoch")?,
+        },
+        "nominate" => {
+            let mut exclude = std::collections::BTreeSet::new();
+            for (_, class) in flags.iter().filter(|(f, _)| *f == "--exclude") {
+                match taso_warden::nominate::class_named(class) {
+                    Some(c) if exclude.insert(c) => {}
+                    Some(_) => return Err(format!("--exclude {class:?} is given twice")),
+                    None => return Err(format!("--exclude {class:?} is not a class")),
+                }
+            }
+            Act::Nominate {
+                vessel: id,
+                seal: number("--seal")?.map(Lsn::new),
+                exclude,
+            }
+        }
+        _ => Act::Purge { vessel: id },
+    })
+}
+
+/// What a control command prints for the Warden's answer, and whether
+/// the act is done.
+fn acted_json(
+    vessel: &taso_core::envelope::ChronicleId,
+    answer: &Result<taso_warden::decidesrv::Acted, String>,
+) -> (serde_json::Value, bool) {
+    use taso_warden::decidesrv::Acted;
+    let mut j = json!({"vessel": hex(vessel.as_bytes())});
+    let done = match answer {
+        Ok(Acted::Done { before }) => {
+            j["done"] = json!(true);
+            j["before"] = json!(before);
+            true
+        }
+        Ok(Acted::Forked {
+            child,
+            subject,
+            slot,
+            seal,
+        }) => {
+            j["forked"] = json!({
+                "child": hex(child.as_bytes()),
+                "subject": subject,
+                "uid_slot": slot,
+                "seal": seal.get(),
+            });
+            true
+        }
+        Ok(Acted::NotDone(why)) => {
+            j["not_done"] = json!(why);
+            false
+        }
+        Err(why) => {
+            j["error"] = json!(why);
+            false
+        }
+    };
+    (j, done)
+}
+
+/// `fork`, `takeover`, `nominate`, `purge`: an operator's act on one
+/// Vessel, asked of the Warden over its control socket (D116).
+fn control(cmd: &str, args: &[String]) -> ExitCode {
+    use taso_warden::decidesrv::DeciderClient;
+    let (rest, path) = match config_arg(args) {
+        Ok(a) => a,
+        Err(e) => return usage(&e),
+    };
+    let config = match read_config(path) {
+        Ok(c) => c,
+        Err(e) => return usage(&format!("{path}: {e}")),
+    };
+    let act = match act_of(cmd, &rest, &|name| vessel_of(&config, name)) {
+        Ok(a) => a,
+        Err(e) => return usage(&e),
+    };
+    let socket = &config.decider.socket;
+    let answer = DeciderClient::connect(socket)
+        .map_err(|e| format!("the Warden's control socket {}: {e}", socket.display()))
+        .and_then(|mut c| c.act(&act));
+    let (line, done) = acted_json(&act.vessel(), &answer);
+    println!("{line}");
+    if done {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
 fn decide(args: &[String], approval: bool) -> ExitCode {
     use taso_warden::decidesrv::{DeciderClient, Ruling};
     let (arg, op, reason, path) = match decide_args(args, approval) {
@@ -1410,6 +1591,132 @@ mod tests {
     fn chmod(p: &Path, m: u32) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    }
+
+    /// D116: each control command's line becomes its act, with the
+    /// Vessel named and the flags of that command only; a flag of another
+    /// command, one given twice, a missing one, a value that is no
+    /// number, an unknown class or a second Vessel is refused by name
+    /// before the Warden is asked.
+    #[test]
+    fn a_control_commands_line_becomes_its_act() {
+        use taso_core::contract::PathClass;
+        use taso_core::envelope::{ChronicleId, Lsn};
+        use taso_warden::decidesrv::Act;
+        let id = ChronicleId::from_bytes([7; 16]);
+        let vessel = |name: &str| -> Result<ChronicleId, String> {
+            if name == "p" {
+                Ok(id)
+            } else {
+                Err(format!("{name:?} is not a Vessel"))
+            }
+        };
+        let act = |cmd: &str, line: &[&str]| act_of(cmd, line, &vessel);
+        assert_eq!(
+            act("fork", &["p"]),
+            Ok(Act::Fork {
+                parent: id,
+                at: None
+            })
+        );
+        assert_eq!(
+            act("fork", &["--at", "7", "p"]),
+            Ok(Act::Fork {
+                parent: id,
+                at: Some(Lsn::new(7))
+            })
+        );
+        assert_eq!(
+            act("takeover", &["p", "--holder", "2", "--epoch", "9"]),
+            Ok(Act::Takeover {
+                vessel: id,
+                holder: 2,
+                epoch: 9
+            })
+        );
+        assert_eq!(
+            act(
+                "nominate",
+                &[
+                    "p",
+                    "--exclude",
+                    "Config",
+                    "--seal",
+                    "4",
+                    "--exclude",
+                    "Source"
+                ]
+            ),
+            Ok(Act::Nominate {
+                vessel: id,
+                seal: Some(Lsn::new(4)),
+                exclude: [PathClass::Config, PathClass::Source].into()
+            })
+        );
+        assert_eq!(act("purge", &["p"]), Ok(Act::Purge { vessel: id }));
+
+        let refused = |cmd: &str, line: &[&str], why: &str| {
+            let e = act(cmd, line).unwrap_err();
+            assert!(e.contains(why), "{cmd} {line:?}: {e}");
+        };
+        refused("fork", &[], "a Vessel is needed");
+        refused("fork", &["q"], "is not a Vessel");
+        refused("fork", &["p", "p"], "takes one Vessel");
+        refused("fork", &["p", "--seal", "4"], "fork takes no --seal");
+        refused("fork", &["p", "--at"], "--at needs a value");
+        refused("fork", &["p", "--at", "x"], "is not a number");
+        refused(
+            "fork",
+            &["p", "--at", "1", "--at", "2"],
+            "--at is given twice",
+        );
+        refused("takeover", &["p", "--epoch", "9"], "--holder is needed");
+        refused("takeover", &["p", "--holder", "2"], "--epoch is needed");
+        refused("nominate", &["p", "--exclude", "config"], "is not a class");
+        refused(
+            "nominate",
+            &["p", "--exclude", "Config", "--exclude", "Config"],
+            "is given twice",
+        );
+        refused("purge", &["p", "--at", "1"], "purge takes no --at");
+    }
+
+    /// What a control command prints, and its exit: done (now or before)
+    /// and a fork's child are success; not done and an error are not, and
+    /// each says why under its own key.
+    #[test]
+    fn a_control_commands_answer_is_one_line_that_says_what_became_of_it() {
+        use taso_core::envelope::{ChronicleId, Lsn};
+        use taso_warden::decidesrv::Acted;
+        let id = ChronicleId::from_bytes([7; 16]);
+        let v = "07".repeat(16);
+        assert_eq!(
+            acted_json(&id, &Ok(Acted::Done { before: true })),
+            (json!({"vessel": v, "done": true, "before": true}), true)
+        );
+        assert_eq!(
+            acted_json(
+                &id,
+                &Ok(Acted::Forked {
+                    child: ChronicleId::from_bytes([9; 16]),
+                    subject: "p-fork-3".into(),
+                    slot: 3,
+                    seal: Lsn::new(7),
+                })
+            ),
+            (
+                json!({"vessel": v, "forked": {"child": "09".repeat(16), "subject": "p-fork-3", "uid_slot": 3, "seal": 7}}),
+                true
+            )
+        );
+        assert_eq!(
+            acted_json(&id, &Ok(Acted::NotDone("a source lists it".into()))),
+            (json!({"vessel": v, "not_done": "a source lists it"}), false)
+        );
+        assert_eq!(
+            acted_json(&id, &Err("send it again".into())),
+            (json!({"vessel": v, "error": "send it again"}), false)
+        );
     }
 
     /// Audit 2026-11-16, S1: `init`'s directories were made with the
