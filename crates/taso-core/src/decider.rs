@@ -16,6 +16,12 @@
 //! | `Deny { vessel, op, reason }` | 5 | `Denied { op, before }` | 6 |
 //! | | | `Refused { op, why }` | 7 |
 //! | `Resolve { vessel, op, resolution, reason }` | 6 | `Resolved { op, before }` | 8 |
+//! | (`Status`, with the status record) | 7 | (`Status`) | 9 |
+//! | `Fork { parent, at }` | 8 | `Done { before }` | 10 |
+//! | `Promote { parent, child, at }` | 9 | `NotDone { why }` | 11 |
+//! | `Takeover { vessel, holder, epoch }` | 10 | `Forked { child, subject, slot, seal }` | 12 |
+//! | `Nominate { vessel, seal, exclude }` | 11 | | |
+//! | `Purge { vessel }` | 12 | | |
 //!
 //! A [`Resolution`]: `Applied` 0, `NotApplied` 1, `AcceptedUnknown` 2.
 //!
@@ -60,19 +66,37 @@
 //! the obligation and gives the Vessel back its effect authority.  Asked
 //! again with the same answer and reason, it answers `Resolved` with
 //! `before` set and writes nothing.
+//!
+//! **The control requests** (version 5; spec D116: the decider socket is
+//! the node's one control socket).  An operator's acts on one Vessel,
+//! named by its id, that are not "which Vessels should run" (the
+//! sources say that): `Fork`, `Promote`, `Takeover`, `Nominate`,
+//! `Purge`.  Each is handed to the Vessel's owner and checked there by
+//! the rules the act has always had.  Each is answered `Done { before }`
+//! (taken; or with `before` set, the same act was recorded before and
+//! nothing was written, so a lost reply is answered by asking again),
+//! `NotDone { why }` (not taken, nothing changed: for good, or until
+//! the state `why` names changes), or `Error` (the Warden could not
+//! answer now; the same request may be sent again).  `Fork` alone
+//! answers `Forked`: the Warden chooses the child's uid slot, as for a
+//! fork an agent asks for, so its reply says which child was made; a
+//! `Fork` sent again makes another child (S6-a (a), 2026-12-04).  Tags 7
+//! (request) and 9 (reply) are `Status`'s, which comes with the status
+//! record.
 
 use crate::canon::{Canon, Canonical};
 use crate::contract::{
-    Candidate, Refusal, VerdictRequest, VerificationFinished, VerificationStarted,
+    Candidate, PathClass, Refusal, VerdictRequest, VerificationFinished, VerificationStarted,
 };
 use crate::decode::{DecodeError, Reader};
 use crate::envelope::{ChronicleId, HashVal, Lsn};
 use crate::record::{IntentRecord, OutcomeState};
+use std::collections::BTreeSet;
 
 /// The protocol version.  2: `Pending` in pages (review fix N3b-a).  3:
-/// `Proposals`.  4: `Resolve`.  A peer speaking another version is
-/// refused at `Hello`.
-pub const VERSION: u32 = 4;
+/// `Proposals`.  4: `Resolve`.  5: the control requests (D116).  A peer
+/// speaking another version is refused at `Hello`.
+pub const VERSION: u32 = 5;
 
 /// The most bytes of a `Deny`'s or a `Resolve`'s reason: it is recorded
 /// with the action and read by the agent.
@@ -285,6 +309,52 @@ pub enum Request {
         /// Why, for the history ([`MAX_DENY_REASON`]); not empty.
         reason: String,
     },
+    /// Fork a child of `parent` from one of its shipped Seals (D101), in
+    /// the first free of the uid slots its entry gives for forks.  The
+    /// child is made, and holds its effects; its agent runs when a source
+    /// lists it (S6-b (a)).
+    Fork {
+        /// The parent's Chronicle id.
+        parent: ChronicleId,
+        /// The Seal; `None`: its newest shipped one.
+        at: Option<Lsn>,
+    },
+    /// Promote `child`, a fork of `parent` on this node, at one of the
+    /// child's Seals (§1.4).
+    Promote {
+        /// The parent's Chronicle id.
+        parent: ChronicleId,
+        /// The child's.
+        child: ChronicleId,
+        /// The child's Seal; `None`: its newest.
+        at: Option<Lsn>,
+    },
+    /// Take `vessel` over for this Warden from exactly the holding the
+    /// operator read (D107): one that is no longer current refuses
+    /// itself.
+    Takeover {
+        /// The Vessel's Chronicle id.
+        vessel: ChronicleId,
+        /// The Warden that holds it.
+        holder: u64,
+        /// Its epoch.
+        epoch: u64,
+    },
+    /// Nominate one of `vessel`'s Seals as a Candidate (§3.1).
+    Nominate {
+        /// The Vessel's Chronicle id.
+        vessel: ChronicleId,
+        /// The Seal; `None`: its newest.
+        seal: Option<Lsn>,
+        /// The classes dropped.
+        exclude: BTreeSet<PathClass>,
+    },
+    /// Purge `vessel` now, by the TTL pass's steps and blockers (D81,
+    /// D85), whatever its TTL.
+    Purge {
+        /// The Vessel's Chronicle id.
+        vessel: ChronicleId,
+    },
 }
 
 /// A reply from the decider socket.
@@ -351,6 +421,30 @@ pub enum Reply {
         /// The same answer was recorded before this request: nothing was
         /// written.
         before: bool,
+    },
+    /// A control request's act is done.
+    Done {
+        /// The same act was recorded before this request: nothing was
+        /// written.
+        before: bool,
+    },
+    /// A control request's act was not taken; nothing changed.
+    NotDone {
+        /// Why, for a person: for good, or until the state it names
+        /// changes.
+        why: String,
+    },
+    /// A `Fork` is done: the child it made.
+    Forked {
+        /// The child's Chronicle id.
+        child: ChronicleId,
+        /// Its subject, in its parent's namespace: what a source's entry
+        /// names to run it.
+        subject: String,
+        /// Its uid slot, for that entry.
+        slot: u32,
+        /// The parent's Seal it was forked from.
+        seal: Lsn,
     },
 }
 
@@ -491,6 +585,39 @@ impl Request {
                 vessel.canon(&mut c);
                 c.u64(*op).tag(resolution.tag()).str(reason);
             }
+            Self::Fork { parent, at } => {
+                c.tag(8);
+                parent.canon(&mut c);
+                c.option(at.as_ref());
+            }
+            Self::Promote { parent, child, at } => {
+                c.tag(9);
+                parent.canon(&mut c);
+                child.canon(&mut c);
+                c.option(at.as_ref());
+            }
+            Self::Takeover {
+                vessel,
+                holder,
+                epoch,
+            } => {
+                c.tag(10);
+                vessel.canon(&mut c);
+                c.u64(*holder).u64(*epoch);
+            }
+            Self::Nominate {
+                vessel,
+                seal,
+                exclude,
+            } => {
+                c.tag(11);
+                vessel.canon(&mut c);
+                c.option(seal.as_ref()).set(exclude.iter());
+            }
+            Self::Purge { vessel } => {
+                c.tag(12);
+                vessel.canon(&mut c);
+            }
         }
         c.into_bytes()
     }
@@ -529,6 +656,28 @@ impl Request {
                     (at, t) => return Reader::bad(at, "resolution", t),
                 },
                 reason: r.string()?,
+            },
+            (_, 8) => Self::Fork {
+                parent: r.chronicle()?,
+                at: r.option(Reader::lsn)?,
+            },
+            (_, 9) => Self::Promote {
+                parent: r.chronicle()?,
+                child: r.chronicle()?,
+                at: r.option(Reader::lsn)?,
+            },
+            (_, 10) => Self::Takeover {
+                vessel: r.chronicle()?,
+                holder: r.u64()?,
+                epoch: r.u64()?,
+            },
+            (_, 11) => Self::Nominate {
+                vessel: r.chronicle()?,
+                seal: r.option(Reader::lsn)?,
+                exclude: r.class_set()?,
+            },
+            (_, 12) => Self::Purge {
+                vessel: r.chronicle()?,
             },
             (at, t) => return Reader::bad(at, "decider request", t),
         };
@@ -576,6 +725,23 @@ impl Reply {
             }
             Self::Resolved { op, before } => {
                 c.tag(8).u64(*op).bool(*before);
+            }
+            Self::Done { before } => {
+                c.tag(10).bool(*before);
+            }
+            Self::NotDone { why } => {
+                c.tag(11).str(why);
+            }
+            Self::Forked {
+                child,
+                subject,
+                slot,
+                seal,
+            } => {
+                c.tag(12);
+                child.canon(&mut c);
+                c.str(subject).u32(*slot);
+                seal.canon(&mut c);
             }
         }
         c.into_bytes()
@@ -627,6 +793,14 @@ impl Reply {
             (_, 8) => Self::Resolved {
                 op: r.u64()?,
                 before: r.bool()?,
+            },
+            (_, 10) => Self::Done { before: r.bool()? },
+            (_, 11) => Self::NotDone { why: r.string()? },
+            (_, 12) => Self::Forked {
+                child: r.chronicle()?,
+                subject: r.string()?,
+                slot: r.u32()?,
+                seal: r.lsn()?,
             },
             (at, t) => return Reader::bad(at, "decider reply", t),
         };
@@ -1000,6 +1174,145 @@ mod tests {
             x.push(0);
             assert!(Reply::decode(&x).is_err());
             assert!(Reply::decode(&b[..b.len() - 1]).is_err());
+        }
+    }
+
+    /// Version 5 (D116): each control request and each of their replies
+    /// round-trips under its own tag, and decoding is strict.  A Seal
+    /// left out is not Seal 0; an exclude set out of order is refused
+    /// (one encoding per set).  Tags 7 and 9 are kept for `Status`.
+    #[test]
+    fn the_control_requests_round_trip_and_decoding_is_strict() {
+        let (p, c) = (
+            ChronicleId::from_bytes([5; 16]),
+            ChronicleId::from_bytes([6; 16]),
+        );
+        let exclude: BTreeSet<PathClass> = [PathClass::Config, PathClass::Source].into();
+        let reqs = [
+            (
+                Request::Fork {
+                    parent: p,
+                    at: None,
+                },
+                8,
+            ),
+            (
+                Request::Fork {
+                    parent: p,
+                    at: Some(Lsn::new(7)),
+                },
+                8,
+            ),
+            (
+                Request::Promote {
+                    parent: p,
+                    child: c,
+                    at: None,
+                },
+                9,
+            ),
+            (
+                Request::Promote {
+                    parent: p,
+                    child: c,
+                    at: Some(Lsn::new(3)),
+                },
+                9,
+            ),
+            (
+                Request::Takeover {
+                    vessel: p,
+                    holder: 2,
+                    epoch: 9,
+                },
+                10,
+            ),
+            (
+                Request::Nominate {
+                    vessel: p,
+                    seal: None,
+                    exclude: BTreeSet::new(),
+                },
+                11,
+            ),
+            (
+                Request::Nominate {
+                    vessel: p,
+                    seal: Some(Lsn::new(4)),
+                    exclude: exclude.clone(),
+                },
+                11,
+            ),
+            (Request::Purge { vessel: p }, 12),
+        ];
+        for (q, tag) in &reqs {
+            let b = q.encode();
+            assert_eq!(b[0], *tag, "{q:?}");
+            assert_eq!(&Request::decode(&b).unwrap(), q);
+            let mut x = b.clone();
+            x.push(0);
+            assert!(Request::decode(&x).is_err(), "{q:?}");
+            assert!(Request::decode(&b[..b.len() - 1]).is_err(), "{q:?}");
+        }
+        assert_ne!(
+            Request::Fork {
+                parent: p,
+                at: None
+            }
+            .encode(),
+            Request::Fork {
+                parent: p,
+                at: Some(Lsn::new(0))
+            }
+            .encode()
+        );
+        // The same set, its two classes the other way round.
+        let b = reqs[6].0.encode();
+        let n = b.len();
+        let mut swapped = b.clone();
+        swapped.swap(n - 2, n - 1);
+        assert_ne!(swapped, b);
+        assert!(Request::decode(&swapped).is_err(), "a set out of order");
+        for t in [7u8, 13] {
+            assert!(matches!(
+                Request::decode(&[t]),
+                Err(DecodeError::BadTag { .. })
+            ));
+        }
+
+        let replies = [
+            (Reply::Done { before: false }, 10),
+            (Reply::Done { before: true }, 10),
+            (
+                Reply::NotDone {
+                    why: "a source lists it".into(),
+                },
+                11,
+            ),
+            (
+                Reply::Forked {
+                    child: c,
+                    subject: "p-fork-3".into(),
+                    slot: 3,
+                    seal: Lsn::new(7),
+                },
+                12,
+            ),
+        ];
+        for (r, tag) in &replies {
+            let b = r.encode();
+            assert_eq!(b[0], *tag, "{r:?}");
+            assert_eq!(&Reply::decode(&b).unwrap(), r);
+            let mut x = b.clone();
+            x.push(0);
+            assert!(Reply::decode(&x).is_err(), "{r:?}");
+            assert!(Reply::decode(&b[..b.len() - 1]).is_err(), "{r:?}");
+        }
+        for t in [9u8, 13] {
+            assert!(matches!(
+                Reply::decode(&[t]),
+                Err(DecodeError::BadTag { .. })
+            ));
         }
     }
 
