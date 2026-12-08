@@ -16,7 +16,7 @@
 //! | `Deny { vessel, op, reason }` | 5 | `Denied { op, before }` | 6 |
 //! | | | `Refused { op, why }` | 7 |
 //! | `Resolve { vessel, op, resolution, reason }` | 6 | `Resolved { op, before }` | 8 |
-//! | (`Status`, with the status record) | 7 | (`Status`) | 9 |
+//! | `Status { vessel, after }` | 7 | `Status { items, more }` | 9 |
 //! | `Fork { parent, at }` | 8 | `Done { before }` | 10 |
 //! | `Promote { parent, child, at }` | 9 | `NotDone { why }` | 11 |
 //! | `Takeover { vessel, holder, epoch }` | 10 | `Forked { child, subject, slot, seal }` | 12 |
@@ -80,9 +80,16 @@
 //! answer now; the same request may be sent again).  `Fork` alone
 //! answers `Forked`: the Warden chooses the child's uid slot, as for a
 //! fork an agent asks for, so its reply says which child was made; a
-//! `Fork` sent again makes another child (S6-a (a), 2026-12-04).  Tags 7
-//! (request) and 9 (reply) are `Status`'s, which comes with the status
-//! record.
+//! `Fork` sent again makes another child (S6-a (a), 2026-12-04).
+//!
+//! `Status` (D115 item 6, D116; step 7, 2026-12-08) reads the Warden's
+//! status records: the one of `vessel`, or, with no `vessel`, every
+//! record in Vessel id order after `after`, in pages of at most
+//! [`STATUS_PAGE`] with `more` while any remain.  A read: it asks no
+//! Vessel's owner and waits for none (S7-a (a)); a record is what its
+//! owner last wrote.  A [`StatusItem`]'s state: `Closed` 0, `Open` 1,
+//! `Running` 2, `Fenced` 3, `Refused` 4, `Failed` 5.  A [`LastRun`]'s
+//! start: `Birth` 0, `Open` 1, `Rebirth` 2.
 
 use crate::canon::{Canon, Canonical};
 use crate::contract::{
@@ -109,6 +116,252 @@ pub const PENDING_PAGE: usize = 64;
 /// reply stays well under the 16 MiB frame whatever an item holds (64
 /// items are about 4.3 MiB today).  A page always holds at least one item.
 pub const PENDING_PAGE_BYTES: usize = 8 << 20;
+
+/// The most records in one `Status` page (a record is a few hundred
+/// bytes: a page is far under a frame).
+pub const STATUS_PAGE: usize = 64;
+
+/// Where a Vessel is on a Warden, as its status record says.  The first
+/// four are its owner's states (D115); the last two are of a Vessel that
+/// has no open owner here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VesselState {
+    /// Not opened yet, or closed.
+    Closed,
+    /// Opened and recovered: its sender and reviewer are served; no
+    /// agent runs.
+    Open,
+    /// Its agent runs.
+    Running,
+    /// Another Warden holds it now (D113).
+    Fenced,
+    /// Its entry was refused, by the source or the guard: nothing was
+    /// opened.
+    Refused,
+    /// Its opening or its start failed.
+    Failed,
+}
+
+impl VesselState {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Closed => 0,
+            Self::Open => 1,
+            Self::Running => 2,
+            Self::Fenced => 3,
+            Self::Refused => 4,
+            Self::Failed => 5,
+        }
+    }
+
+    /// Its name, as `taso-ctl status` prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::Open => "open",
+            Self::Running => "running",
+            Self::Fenced => "fenced",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// How a run's opening found the Vessel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HowStarted {
+    /// Born here.
+    Birth,
+    /// Its state was on this node: opened.
+    Open,
+    /// Rebuilt from the store.
+    Rebirth,
+}
+
+impl HowStarted {
+    fn tag(self) -> u8 {
+        match self {
+            Self::Birth => 0,
+            Self::Open => 1,
+            Self::Rebirth => 2,
+        }
+    }
+
+    /// Its name, as `taso-ctl status` prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Birth => "birth",
+            Self::Open => "open",
+            Self::Rebirth => "rebirth",
+        }
+    }
+}
+
+/// The last run of a Vessel's agent on this Warden, as its report had it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastRun {
+    /// How its opening found the Vessel.
+    pub start: HowStarted,
+    /// Whether the agent exited well; `None`: no agent ran.
+    pub agent_ok: Option<bool>,
+    /// The run ended on a stop.
+    pub stopped: bool,
+    /// The run ended because another Warden holds the Vessel.
+    pub fenced: bool,
+    /// The birth Seal, if this run's start took it.
+    pub birth_seal: Option<Lsn>,
+    /// The Seal the state was reset to at the start, if it was.
+    pub reset_to: Option<Lsn>,
+    /// Blocks of the Vessel's filesystem the reset discarded, where the
+    /// store counts them.
+    pub discarded_blocks: Option<u64>,
+}
+
+/// One Vessel's status record (D115 item 6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatusItem {
+    /// The Vessel's Chronicle id.
+    pub vessel: ChronicleId,
+    /// Its subject in the source; `None`: no source lists it (the Warden
+    /// opened it by id).
+    pub subject: Option<String>,
+    /// Its uid slot; `None`: no source lists it.
+    pub uid_slot: Option<u32>,
+    /// Where it is.
+    pub state: VesselState,
+    /// Why, for `Fenced`, `Refused` and `Failed`; empty otherwise.
+    pub why: String,
+    /// The Warden that holds it and the epoch, as this Warden last read
+    /// or wrote them; `None`: never opened here.
+    pub holding: Option<(u64, u64)>,
+    /// Its newest Seal: lsn and turn.
+    pub last_seal: Option<(Lsn, u64)>,
+    /// Its shipped anchor.
+    pub shipped: Option<Lsn>,
+    /// The last run of its agent since this Warden started.
+    pub last_run: Option<LastRun>,
+    /// Its fork slots, in the entry's order, and the child born in each.
+    pub forks: Vec<(u32, Option<ChronicleId>)>,
+    /// Actions held for a reviewer.
+    pub held: u64,
+    /// Actions released.
+    pub released: u64,
+    /// Released actions that have no outcome yet.
+    pub unanswered: u64,
+}
+
+fn opt_u64(out: &mut Canon, v: Option<u64>) {
+    match v {
+        None => out.tag(0),
+        Some(n) => out.tag(1).u64(n),
+    };
+}
+
+impl Canonical for LastRun {
+    fn canon(&self, out: &mut Canon) {
+        out.tag(self.start.tag());
+        match self.agent_ok {
+            None => out.tag(0),
+            Some(ok) => out.tag(1).bool(ok),
+        };
+        out.bool(self.stopped)
+            .bool(self.fenced)
+            .option(self.birth_seal.as_ref())
+            .option(self.reset_to.as_ref());
+        opt_u64(out, self.discarded_blocks);
+    }
+}
+
+impl Canonical for StatusItem {
+    fn canon(&self, out: &mut Canon) {
+        self.vessel.canon(out);
+        match &self.subject {
+            None => out.tag(0),
+            Some(s) => out.tag(1).str(s),
+        };
+        match self.uid_slot {
+            None => out.tag(0),
+            Some(n) => out.tag(1).u32(n),
+        };
+        out.tag(self.state.tag()).str(&self.why);
+        match self.holding {
+            None => out.tag(0),
+            Some((holder, epoch)) => out.tag(1).u64(holder).u64(epoch),
+        };
+        match &self.last_seal {
+            None => out.tag(0),
+            Some((lsn, turn)) => {
+                out.tag(1);
+                lsn.canon(out);
+                out.u64(*turn)
+            }
+        };
+        out.option(self.shipped.as_ref())
+            .option(self.last_run.as_ref());
+        out.u64(self.forks.len() as u64);
+        for (slot, child) in &self.forks {
+            out.u32(*slot).option(child.as_ref());
+        }
+        out.u64(self.held).u64(self.released).u64(self.unanswered);
+    }
+}
+
+fn status_item(r: &mut Reader<'_>) -> Result<StatusItem, DecodeError> {
+    Ok(StatusItem {
+        vessel: r.chronicle()?,
+        subject: r.option(Reader::string)?,
+        uid_slot: r.option(Reader::u32)?,
+        state: match r.tag()? {
+            (_, 0) => VesselState::Closed,
+            (_, 1) => VesselState::Open,
+            (_, 2) => VesselState::Running,
+            (_, 3) => VesselState::Fenced,
+            (_, 4) => VesselState::Refused,
+            (_, 5) => VesselState::Failed,
+            (at, t) => return Reader::bad(at, "vessel state", t),
+        },
+        why: r.string()?,
+        holding: r.option(|r| Ok((r.u64()?, r.u64()?)))?,
+        last_seal: r.option(|r| Ok((r.lsn()?, r.u64()?)))?,
+        shipped: r.option(Reader::lsn)?,
+        last_run: r.option(|r| {
+            Ok(LastRun {
+                start: match r.tag()? {
+                    (_, 0) => HowStarted::Birth,
+                    (_, 1) => HowStarted::Open,
+                    (_, 2) => HowStarted::Rebirth,
+                    (at, t) => return Reader::bad(at, "how a run started", t),
+                },
+                agent_ok: r.option(Reader::bool)?,
+                stopped: r.bool()?,
+                fenced: r.bool()?,
+                birth_seal: r.option(Reader::lsn)?,
+                reset_to: r.option(Reader::lsn)?,
+                discarded_blocks: r.option(Reader::u64)?,
+            })
+        })?,
+        forks: r.seq(|r| Ok((r.u32()?, r.option(Reader::chronicle)?)))?,
+        held: r.u64()?,
+        released: r.u64()?,
+        unanswered: r.u64()?,
+    })
+}
+
+/// One page of `items` (every status record, any order) after `after`:
+/// sorted by Vessel id, at most [`STATUS_PAGE`], and whether more remain.
+/// What a Warden answers `Status` of every Vessel with.
+pub fn status_page(
+    mut items: Vec<StatusItem>,
+    after: Option<ChronicleId>,
+) -> (Vec<StatusItem>, bool) {
+    let id = |i: &StatusItem| *i.vessel.as_bytes();
+    items.retain(|i| after.is_none_or(|a| id(i) > *a.as_bytes()));
+    items.sort_by_key(id);
+    items.dedup_by(|a, b| a.vessel == b.vessel);
+    let more = items.len() > STATUS_PAGE;
+    items.truncate(STATUS_PAGE);
+    (items, more)
+}
 
 /// One pending Candidate (D73): the accepted record and its finished
 /// attempts, in the order they started.
@@ -309,6 +562,14 @@ pub enum Request {
         /// Why, for the history ([`MAX_DENY_REASON`]); not empty.
         reason: String,
     },
+    /// The Warden's status records (D115 item 6): a read.
+    Status {
+        /// The Vessel whose record is asked; `None`: every record.
+        vessel: Option<ChronicleId>,
+        /// With no `vessel`: the last Vessel id of the page before;
+        /// `None`: from the first.  With a `vessel` it is `None`.
+        after: Option<ChronicleId>,
+    },
     /// Fork a child of `parent` from one of its shipped Seals (D101), in
     /// the first free of the uid slots its entry gives for forks.  The
     /// child is made, and holds its effects; its agent runs when a source
@@ -421,6 +682,14 @@ pub enum Reply {
         /// The same answer was recorded before this request: nothing was
         /// written.
         before: bool,
+    },
+    /// The status records asked for.
+    Status {
+        /// One record (none: the Warden has no record of that Vessel), or
+        /// a page of all, in Vessel id order.
+        items: Vec<StatusItem>,
+        /// More remain after this page.
+        more: bool,
     },
     /// A control request's act is done.
     Done {
@@ -585,6 +854,9 @@ impl Request {
                 vessel.canon(&mut c);
                 c.u64(*op).tag(resolution.tag()).str(reason);
             }
+            Self::Status { vessel, after } => {
+                c.tag(7).option(vessel.as_ref()).option(after.as_ref());
+            }
             Self::Fork { parent, at } => {
                 c.tag(8);
                 parent.canon(&mut c);
@@ -656,6 +928,10 @@ impl Request {
                     (at, t) => return Reader::bad(at, "resolution", t),
                 },
                 reason: r.string()?,
+            },
+            (_, 7) => Self::Status {
+                vessel: r.option(Reader::chronicle)?,
+                after: r.option(Reader::chronicle)?,
             },
             (_, 8) => Self::Fork {
                 parent: r.chronicle()?,
@@ -729,6 +1005,9 @@ impl Reply {
             Self::Done { before } => {
                 c.tag(10).bool(*before);
             }
+            Self::Status { items, more } => {
+                c.tag(9).seq(items.iter()).bool(*more);
+            }
             Self::NotDone { why } => {
                 c.tag(11).str(why);
             }
@@ -795,6 +1074,10 @@ impl Reply {
                 before: r.bool()?,
             },
             (_, 10) => Self::Done { before: r.bool()? },
+            (_, 9) => Self::Status {
+                items: r.seq(status_item)?,
+                more: r.bool()?,
+            },
             (_, 11) => Self::NotDone { why: r.string()? },
             (_, 12) => Self::Forked {
                 child: r.chronicle()?,
@@ -896,7 +1179,7 @@ mod tests {
             }
         }
         assert!(matches!(
-            Request::decode(&[7]),
+            Request::decode(&[13]),
             Err(DecodeError::BadTag { .. })
         ));
         for p in every_reply() {
@@ -908,7 +1191,7 @@ mod tests {
             assert!(Reply::decode(&b[..b.len() - 1]).is_err());
         }
         assert!(matches!(
-            Reply::decode(&[9]),
+            Reply::decode(&[13]),
             Err(DecodeError::BadTag { .. })
         ));
         assert!(Reply::decode(&[2, 5]).is_err(), "no answer tag 5 (D86)");
@@ -1180,7 +1463,7 @@ mod tests {
     /// Version 5 (D116): each control request and each of their replies
     /// round-trips under its own tag, and decoding is strict.  A Seal
     /// left out is not Seal 0; an exclude set out of order is refused
-    /// (one encoding per set).  Tags 7 and 9 are kept for `Status`.
+    /// (one encoding per set).
     #[test]
     fn the_control_requests_round_trip_and_decoding_is_strict() {
         let (p, c) = (
@@ -1273,7 +1556,7 @@ mod tests {
         swapped.swap(n - 2, n - 1);
         assert_ne!(swapped, b);
         assert!(Request::decode(&swapped).is_err(), "a set out of order");
-        for t in [7u8, 13] {
+        for t in [13u8, 14] {
             assert!(matches!(
                 Request::decode(&[t]),
                 Err(DecodeError::BadTag { .. })
@@ -1308,12 +1591,150 @@ mod tests {
             assert!(Reply::decode(&x).is_err(), "{r:?}");
             assert!(Reply::decode(&b[..b.len() - 1]).is_err(), "{r:?}");
         }
-        for t in [9u8, 13] {
+        for t in [13u8, 14] {
             assert!(matches!(
                 Reply::decode(&[t]),
                 Err(DecodeError::BadTag { .. })
             ));
         }
+    }
+
+    fn record(id: u8) -> StatusItem {
+        StatusItem {
+            vessel: ChronicleId::from_bytes([id; 16]),
+            subject: None,
+            uid_slot: None,
+            state: VesselState::Closed,
+            why: String::new(),
+            holding: None,
+            last_seal: None,
+            shipped: None,
+            last_run: None,
+            forks: vec![],
+            held: 0,
+            released: 0,
+            unanswered: 0,
+        }
+    }
+
+    /// Step 7: `Status` and its records round-trip, with every field
+    /// empty and every field set, in every state and start; a trailing
+    /// byte, a cut body, and a state or a start that is not one are
+    /// refused.
+    #[test]
+    fn status_round_trips_and_decoding_is_strict() {
+        let (v, w) = (
+            ChronicleId::from_bytes([5; 16]),
+            ChronicleId::from_bytes([6; 16]),
+        );
+        for r in [
+            Request::Status {
+                vessel: None,
+                after: None,
+            },
+            Request::Status {
+                vessel: Some(v),
+                after: None,
+            },
+            Request::Status {
+                vessel: None,
+                after: Some(w),
+            },
+        ] {
+            let b = r.encode();
+            assert_eq!(b[0], 7);
+            assert_eq!(Request::decode(&b).unwrap(), r);
+            let mut x = b.clone();
+            x.push(0);
+            assert!(Request::decode(&x).is_err(), "{r:?}");
+            assert!(Request::decode(&b[..b.len() - 1]).is_err(), "{r:?}");
+        }
+        let full = |state, start, agent_ok| StatusItem {
+            vessel: v,
+            subject: Some("a".into()),
+            uid_slot: Some(3),
+            state,
+            why: "another Warden holds it".into(),
+            holding: Some((2, 9)),
+            last_seal: Some((Lsn::new(40), 7)),
+            shipped: Some(Lsn::new(38)),
+            last_run: Some(LastRun {
+                start,
+                agent_ok,
+                stopped: true,
+                fenced: true,
+                birth_seal: Some(Lsn::new(2)),
+                reset_to: Some(Lsn::new(40)),
+                discarded_blocks: Some(12),
+            }),
+            forks: vec![(4, Some(w)), (5, None)],
+            held: 1,
+            released: 2,
+            unanswered: 3,
+        };
+        let mut items = vec![record(1)];
+        for state in [
+            VesselState::Closed,
+            VesselState::Open,
+            VesselState::Running,
+            VesselState::Fenced,
+            VesselState::Refused,
+            VesselState::Failed,
+        ] {
+            items.push(full(state, HowStarted::Open, Some(true)));
+        }
+        items.push(full(VesselState::Open, HowStarted::Birth, Some(false)));
+        items.push(full(VesselState::Open, HowStarted::Rebirth, None));
+        for (items, more) in [(vec![], false), (items.clone(), true)] {
+            let r = Reply::Status { items, more };
+            let b = r.encode();
+            assert_eq!(b[0], 9);
+            assert_eq!(Reply::decode(&b).unwrap(), r);
+            let mut x = b.clone();
+            x.push(0);
+            assert!(Reply::decode(&x).is_err());
+            assert!(Reply::decode(&b[..b.len() - 1]).is_err());
+        }
+        // One empty record: its state's byte follows the id (16 bytes
+        // after the reply's tag and the count) and two empty options.
+        let one = Reply::Status {
+            items: vec![record(1)],
+            more: false,
+        };
+        let b = one.encode();
+        let at = b
+            .iter()
+            .rposition(|&x| x == 1)
+            .map(|last_id_byte| last_id_byte + 3)
+            .unwrap();
+        assert_eq!(b[at], 0, "Closed");
+        let mut x = b.clone();
+        x[at] = 6;
+        assert!(matches!(Reply::decode(&x), Err(DecodeError::BadTag { .. })));
+    }
+
+    /// Step 7: 150 records, given in any order and one of them twice, are
+    /// each seen once, in Vessel id order, in pages of at most 64; none is
+    /// one empty page.
+    #[test]
+    fn status_pages_cover_every_record_once() {
+        let mut all: Vec<StatusItem> = (0..150u8).rev().map(record).collect();
+        all.push(record(7));
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let (items, more) = status_page(all.clone(), after);
+            assert!(items.len() <= STATUS_PAGE);
+            seen.extend(items.iter().map(|i| i.vessel));
+            after = items.last().map(|i| i.vessel);
+            if !more {
+                break;
+            }
+            assert_eq!(items.len(), STATUS_PAGE);
+        }
+        let want: Vec<ChronicleId> = (0..150u8).map(|i| record(i).vessel).collect();
+        assert_eq!(seen, want);
+        assert_eq!(status_page(vec![], None), (vec![], false));
     }
 
     /// 4a: 150 proposals, given in any order, are each seen once, in op
