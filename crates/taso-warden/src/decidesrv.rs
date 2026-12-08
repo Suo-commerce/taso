@@ -40,6 +40,12 @@
 //! (now or before), a fork's child, not done with why, or (an `Error`)
 //! not answerable now.  The connection stays open after each.
 //!
+//! `Status { vessel, after }` (D115 item 6; step 7) is a read of the
+//! Warden's status records ([`Decide::status`]): the one of `vessel`, or
+//! one page of all, cut by [`taso_core::decider::status_page`].  Each
+//! page asks the Warden again, as `Pending` does.  It asks no Vessel's
+//! owner (S7-a (a)).
+//!
 //! Normative reference: `Taso_spec_p4_contracts` rev. 22, BLAKE3
 //! `f3a54561505ebef478c43426273d79c789ec60dc74d0ff9c74ae0455720bde46`.
 
@@ -56,7 +62,7 @@ use std::time::Duration;
 use std::collections::BTreeSet;
 use taso_core::contract::{PathClass, Peer, VerdictRequest};
 use taso_core::decider::{
-    PendingItem, ProposalItem, Reply, Request, Resolution, VerdictAnswer, VERSION,
+    PendingItem, ProposalItem, Reply, Request, Resolution, StatusItem, VerdictAnswer, VERSION,
 };
 use taso_core::envelope::{ChronicleId, Lsn};
 use taso_core::frame::{self, FrameError};
@@ -119,6 +125,15 @@ pub trait Decide: Send + Sync {
     fn act(&self, act: &Act, peer: Peer) -> Result<Acted, String> {
         let _ = (act, peer);
         Err("this Warden takes no control requests".into())
+    }
+    /// The status record of `vessel` (none: the Warden has no record of
+    /// it), or with `None` every record, in any order (D115 item 6).  A
+    /// read of what the Warden keeps: it asks no Vessel's owner and waits
+    /// for none (S7-a (a)).  A node that keeps no records answers as
+    /// here.
+    fn status(&self, vessel: Option<ChronicleId>) -> Result<Vec<StatusItem>, String> {
+        let _ = vessel;
+        Err("this Warden keeps no status records".into())
     }
 }
 
@@ -572,6 +587,21 @@ fn serve_conn(d: &dyn Decide, mut s: UnixStream, peer: Peer, max_frame: u32) {
                     false,
                 )
             }
+            Ok(Request::Status {
+                vessel: Some(_),
+                after: Some(_),
+            }) => (
+                err("Status of one Vessel takes no `after`: it has no pages"),
+                false,
+            ),
+            Ok(Request::Status { vessel, after }) => match d.status(vessel) {
+                Ok(all) => {
+                    // One Vessel's is at most one record: a page of it is it.
+                    let (items, more) = taso_core::decider::status_page(all, after);
+                    (Reply::Status { items, more }, false)
+                }
+                Err(e) => (err(e), false),
+            },
             Ok(Request::Fork { parent, at }) => {
                 (acted(d.act(&Act::Fork { parent, at }, peer)), false)
             }
@@ -773,6 +803,60 @@ impl DeciderClient {
             (Reply::NotDone { why }, _) => Ok(Acted::NotDone(why)),
             (Reply::Error { message }, _) => Err(message),
             (other, _) => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+
+    /// The status record of `vessel`; `None`: the Warden has no record
+    /// of it.
+    pub fn status(&mut self, vessel: ChronicleId) -> Result<Option<StatusItem>, String> {
+        match self
+            .call(&Request::Status {
+                vessel: Some(vessel),
+                after: None,
+            })
+            .map_err(|e| e.to_string())?
+        {
+            Reply::Status { mut items, more } => match (items.pop(), items.is_empty(), more) {
+                (None, _, false) => Ok(None),
+                (Some(i), true, false) if i.vessel == vessel => Ok(Some(i)),
+                _ => Err("the Warden's answer is not that Vessel's one record".into()),
+            },
+            Reply::Error { message } => Err(message),
+            other => Err(format!("unexpected reply {other:?}")),
+        }
+    }
+
+    /// Every status record, read page by page, in Vessel id order.  Pages
+    /// that do not move forward are an error, never a loop.  Each page is
+    /// the records as they were when it was asked.
+    pub fn status_all(&mut self) -> Result<Vec<StatusItem>, String> {
+        let mut all: Vec<StatusItem> = Vec::new();
+        let mut after = None;
+        loop {
+            let (items, more) = match self
+                .call(&Request::Status {
+                    vessel: None,
+                    after,
+                })
+                .map_err(|e| e.to_string())?
+            {
+                Reply::Status { items, more } => (items, more),
+                Reply::Error { message } => return Err(message),
+                other => return Err(format!("unexpected reply {other:?}")),
+            };
+            let forward = match (items.first().map(|i| i.vessel), after) {
+                (Some(f), Some(a)) => f.as_bytes() > a.as_bytes(),
+                (Some(_), None) => true,
+                (None, _) => !more,
+            };
+            if !forward {
+                return Err("the Warden's Status pages do not move forward".into());
+            }
+            after = items.last().map(|i| i.vessel).or(after);
+            all.extend(items);
+            if !more {
+                return Ok(all);
+            }
         }
     }
 
@@ -1353,6 +1437,136 @@ mod tests {
                 Act::Purge { .. } => Err("its owner is busy: send it again".into()),
             }
         }
+    }
+
+    struct Records(Vec<StatusItem>);
+
+    impl Decide for Records {
+        fn pending(&self) -> Result<Vec<PendingItem>, String> {
+            Ok(Vec::new())
+        }
+        fn verdict(&self, _: &VerdictRequest, _: Peer) -> Result<VerdictAnswer, String> {
+            Err("no verdicts here".into())
+        }
+        fn status(&self, vessel: Option<ChronicleId>) -> Result<Vec<StatusItem>, String> {
+            Ok(self
+                .0
+                .iter()
+                .filter(|i| vessel.is_none_or(|v| v == i.vessel))
+                .cloned()
+                .collect())
+        }
+    }
+
+    fn record(id: u8) -> StatusItem {
+        StatusItem {
+            vessel: ChronicleId::from_bytes([id; 16]),
+            subject: Some(format!("v{id}")),
+            uid_slot: Some(u32::from(id)),
+            state: taso_core::decider::VesselState::Open,
+            why: String::new(),
+            holding: Some((1, 4)),
+            last_seal: Some((Lsn::new(9), 3)),
+            shipped: Some(Lsn::new(9)),
+            last_run: None,
+            forks: vec![],
+            held: 0,
+            released: 0,
+            unanswered: 0,
+        }
+    }
+
+    /// Step 7: `Status` of one Vessel is its record, or none where the
+    /// Warden has none; of all, every record once in Vessel id order,
+    /// page by page (150 records: three pages); one Vessel's with an
+    /// `after` is an Error and the connection goes on.  A Warden that
+    /// keeps no records says so, and one that answers one Vessel with
+    /// another's record is not believed.
+    #[test]
+    fn status_is_one_record_or_every_record_page_by_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let conf = DeciderConf {
+            socket: dir.path().join("d").join("decide.sock"),
+            max_frame_bytes: 64 * 1024,
+            max_connections: 8,
+        };
+        let d = Arc::new(Records((0..150u8).rev().map(record).collect()));
+        let srv = DeciderServer::spawn(&conf, d).unwrap();
+        let mut c = DeciderClient::connect(&conf.socket).unwrap();
+        assert_eq!(
+            c.status(ChronicleId::from_bytes([7; 16])),
+            Ok(Some(record(7)))
+        );
+        assert_eq!(c.status(ChronicleId::from_bytes([200; 16])), Ok(None));
+        let all = c.status_all().unwrap();
+        assert_eq!(all, (0..150u8).map(record).collect::<Vec<_>>());
+        match c
+            .call(&Request::Status {
+                vessel: None,
+                after: None,
+            })
+            .unwrap()
+        {
+            Reply::Status { items, more } => {
+                assert_eq!(items.len(), taso_core::decider::STATUS_PAGE);
+                assert!(more);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            c.call(&Request::Status {
+                vessel: Some(ChronicleId::from_bytes([7; 16])),
+                after: Some(ChronicleId::from_bytes([1; 16])),
+            })
+            .unwrap(),
+            Reply::Error { message } if message.contains("no `after`")
+        ));
+        assert_eq!(
+            c.status(ChronicleId::from_bytes([8; 16])),
+            Ok(Some(record(8)))
+        );
+        srv.stop();
+
+        // A Warden that keeps none.
+        let conf2 = DeciderConf {
+            socket: dir.path().join("e").join("decide.sock"),
+            ..conf.clone()
+        };
+        let srv = DeciderServer::spawn(&conf2, Arc::new(Actor::default())).unwrap();
+        let mut c = DeciderClient::connect(&conf2.socket).unwrap();
+        assert!(c
+            .status_all()
+            .unwrap_err()
+            .contains("keeps no status records"));
+        assert!(c
+            .status(ChronicleId::from_bytes([1; 16]))
+            .unwrap_err()
+            .contains("keeps no status records"));
+        srv.stop();
+
+        // A Warden that answers any Vessel with the same record.
+        struct Same;
+        impl Decide for Same {
+            fn pending(&self) -> Result<Vec<PendingItem>, String> {
+                Ok(Vec::new())
+            }
+            fn verdict(&self, _: &VerdictRequest, _: Peer) -> Result<VerdictAnswer, String> {
+                Err("no verdicts here".into())
+            }
+            fn status(&self, _: Option<ChronicleId>) -> Result<Vec<StatusItem>, String> {
+                Ok(vec![record(3)])
+            }
+        }
+        let conf3 = DeciderConf {
+            socket: dir.path().join("f").join("decide.sock"),
+            ..conf
+        };
+        let _srv = DeciderServer::spawn(&conf3, Arc::new(Same)).unwrap();
+        let mut c = DeciderClient::connect(&conf3.socket).unwrap();
+        assert!(c
+            .status(ChronicleId::from_bytes([4; 16]))
+            .unwrap_err()
+            .contains("not that Vessel's one record"));
     }
 
     /// D116: each control request reaches the Warden as its act, with
