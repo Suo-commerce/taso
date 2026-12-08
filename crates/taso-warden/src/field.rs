@@ -758,76 +758,13 @@ impl<'v, L: Layers> Session<'v, L> {
             Ok(l) => l,
             Err(reason) => return refused(reason),
         };
-        // A fork whose sender has not answered a released action is not
-        // finished: its result is not in (design §1f).  The fork stays
-        // open for its sender; its parent waits, or goes on without it.
-        match log.unanswered() {
-            Ok(ops) if ops.is_empty() => {}
-            Ok(ops) => {
-                let list: Vec<String> = ops.iter().map(|o| o.get().to_string()).collect();
-                return refused(format!(
-                    "{child:?} still waits for its sender's answer to {} released action(s) (op {}): promote it once they are answered, or go on without it",
-                    ops.len(),
-                    list.join(", ")
-                ));
-            }
-            Err(e) => return refused(format!("the log of {child:?} cannot be read: {e}")),
-        }
         let before = self.vessel.tail();
-        let r = fx.promote(self.vessel, &log, at(seal));
+        let (result, adopting) = promote_fork(self.vessel, fx, &log, child, seal);
         if self.vessel.tail() != before {
             self.ledger = self.vessel.tail().lsn;
         }
-        // Whether a Promotion record stands unfinished in the log now.
-        let recorded = fx.pending_promotion().is_some();
-        match r {
-            Ok((record, adopted)) => {
-                self.adopting = true;
-                PromoteResult::Promoted {
-                    seal: record.seal.get(),
-                    adopted: adopted.iter().map(|a| a.op.get()).collect(),
-                }
-            }
-            // Done; Open lists the adopted ops once a ship succeeds (it
-            // retries before each Open).
-            Err(crate::effects::PromoteError::AdoptionNotShipped {
-                promotion, adopted, ..
-            }) => {
-                self.adopting = true;
-                PromoteResult::Promoted {
-                    seal: promotion.seal.get(),
-                    adopted: adopted.iter().map(|a| a.op.get()).collect(),
-                }
-            }
-            // Refused, but the Promotion record may be in the log (the
-            // ship failed, or the adoption did): then this Vessel takes
-            // no Seal until its next start finishes the promotion, as
-            // after one that succeeded (audit 2026-11-09, A4: it sealed
-            // on, and the child's effects were adopted without its files).
-            Err(crate::effects::PromoteError::Vessel(e)) => {
-                self.adopting = recorded;
-                refused(if recorded {
-                    format!("the Promotion is recorded but was not finished ({e}); it is finished at this vessel's next start")
-                } else {
-                    e.to_string()
-                })
-            }
-            // Nothing recorded: the same Promote goes through once the
-            // sender has reported outcomes.
-            Err(crate::effects::PromoteError::OutboxFull { waiting, incoming }) => {
-                self.adopting = recorded;
-                refused(format!(
-                    "this vessel's outbox is full: {waiting} bytes of effects wait for their outcome, and the child's {incoming} bytes of proposals would pass {}; promote again once outcomes are reported",
-                    crate::effects::MAX_OUTBOX
-                ))
-            }
-            Err(crate::effects::PromoteError::NotShipped(e)) => {
-                self.adopting = true;
-                refused(format!(
-                    "the Promotion is recorded but the ledger could not be shipped ({e}); nothing is adopted until it is finished at this vessel's next start"
-                ))
-            }
-        }
+        self.adopting = adopting;
+        result
     }
 
     fn turn_end(&mut self, turn: u64, quiescent: bool) -> Reply {
@@ -950,6 +887,100 @@ fn request_name(req: &Request) -> &'static str {
 }
 
 /// The wire's Seal choice: `None` is the newest.
+/// Promote `child`, a fork of `vessel` whose log is `log`, at its Seal
+/// `seal` (`None`: its newest): the steps a promotion takes whoever asked
+/// for it, the Vessel's agent over the Field ([`Session`]) or an operator
+/// on the Warden's control socket, when no agent runs (D116, S6-c (c);
+/// the daemon: [`crate::daemon`]).
+///
+/// Returns the answer, and whether a Promotion record now stands in the
+/// Vessel's log whose files are adopted at the Vessel's next start (C7):
+/// if so the Vessel takes no Seal until then.  The caller has made sure
+/// that no Seal of the Vessel waits unpublished: the Promotion is shipped
+/// before anything is adopted, and the log does not ship past one (F4b).
+pub(crate) fn promote_fork<L: Layers>(
+    vessel: &mut Vessel<L>,
+    fx: &mut Effects,
+    log: &ReadLog,
+    child: &str,
+    seal: Option<u64>,
+) -> (PromoteResult, bool) {
+    let refused = |reason: String| PromoteResult::Refused { reason };
+    // A fork whose sender has not answered a released action is not
+    // finished: its result is not in (design §1f).  The fork stays
+    // open for its sender; its parent waits, or goes on without it.
+    match log.unanswered() {
+        Ok(ops) if ops.is_empty() => {}
+        Ok(ops) => {
+            let list: Vec<String> = ops.iter().map(|o| o.get().to_string()).collect();
+            return (refused(format!(
+                "{child:?} still waits for its sender's answer to {} released action(s) (op {}): promote it once they are answered, or go on without it",
+                ops.len(),
+                list.join(", ")
+            )), false);
+        }
+        Err(e) => {
+            return (
+                refused(format!("the log of {child:?} cannot be read: {e}")),
+                false,
+            )
+        }
+    }
+    let r = fx.promote(vessel, log, at(seal));
+    // Whether a Promotion record stands unfinished in the log now.
+    let recorded = fx.pending_promotion().is_some();
+    let adopting: bool;
+    let result = match r {
+        Ok((record, adopted)) => {
+            adopting = true;
+            PromoteResult::Promoted {
+                seal: record.seal.get(),
+                adopted: adopted.iter().map(|a| a.op.get()).collect(),
+            }
+        }
+        // Done; Open lists the adopted ops once a ship succeeds (it
+        // retries before each Open).
+        Err(crate::effects::PromoteError::AdoptionNotShipped {
+            promotion, adopted, ..
+        }) => {
+            adopting = true;
+            PromoteResult::Promoted {
+                seal: promotion.seal.get(),
+                adopted: adopted.iter().map(|a| a.op.get()).collect(),
+            }
+        }
+        // Refused, but the Promotion record may be in the log (the
+        // ship failed, or the adoption did): then this Vessel takes
+        // no Seal until its next start finishes the promotion, as
+        // after one that succeeded (audit 2026-11-09, A4: it sealed
+        // on, and the child's effects were adopted without its files).
+        Err(crate::effects::PromoteError::Vessel(e)) => {
+            adopting = recorded;
+            refused(if recorded {
+                format!("the Promotion is recorded but was not finished ({e}); it is finished at this vessel's next start")
+            } else {
+                e.to_string()
+            })
+        }
+        // Nothing recorded: the same Promote goes through once the
+        // sender has reported outcomes.
+        Err(crate::effects::PromoteError::OutboxFull { waiting, incoming }) => {
+            adopting = recorded;
+            refused(format!(
+                "this vessel's outbox is full: {waiting} bytes of effects wait for their outcome, and the child's {incoming} bytes of proposals would pass {}; promote again once outcomes are reported",
+                crate::effects::MAX_OUTBOX
+            ))
+        }
+        Err(crate::effects::PromoteError::NotShipped(e)) => {
+            adopting = true;
+            refused(format!(
+                "the Promotion is recorded but the ledger could not be shipped ({e}); nothing is adopted until it is finished at this vessel's next start"
+            ))
+        }
+    };
+    (result, adopting)
+}
+
 fn at(seal: Option<u64>) -> SealAt {
     match seal {
         None => SealAt::Last,
