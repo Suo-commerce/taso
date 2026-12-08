@@ -4760,9 +4760,97 @@ impl Node {
                 "Vessel {} is running: a Vessel is purged only once no source lists it",
                 id_hex(vessel.id())
             ))),
-            Act::Promote { .. } => Ok(Acted::NotDone(
-                "this Warden does not take Promote as a control request yet".into(),
-            )),
+            // S6-c (c), 2026-12-08: an operator's promotion is done when
+            // no agent runs ([`Node::promote_open`]).  A running agent did
+            // not ask for it: what it did since its last Seal would be
+            // replaced under it.
+            Act::Promote { .. } => Ok(Acted::NotDone(format!(
+                "the agent of Vessel {} runs: promote once it has exited (a running agent promotes its own fork over the Field)",
+                id_hex(vessel.id())
+            ))),
+        }
+    }
+
+    /// An operator's `Promote` of `child` at its Seal `at` (D116), on an
+    /// open Vessel whose agent does not run: recorded and its effects
+    /// adopted now, by the steps the agent's own promotion takes
+    /// ([`crate::field::promote_fork`]); the child's files are adopted at
+    /// the Vessel's next start, before its agent runs (C7).  The same
+    /// promotion asked again is done before.
+    fn promote_open(
+        &self,
+        open: &mut OpenVessel,
+        child: ChronicleId,
+        at: Option<Lsn>,
+    ) -> Result<Acted, String> {
+        let again = "send the same request again";
+        let name = id_hex(child);
+        let log = self.host().read_log_of(child);
+        let frames = open
+            .vessel
+            .chronicle()
+            .frames()
+            .map_err(|e| format!("reading the Vessel's log: {e}: {again}"))?;
+        let fork = log
+            .as_ref()
+            .ok()
+            .and_then(|c| c.lineage.origin.parent().map(|p| p.seal));
+        let packs = self
+            .packs(open.vessel.id())
+            .map_err(|e| format!("{e}: {again}"))?;
+        let already = promoted_before(&frames, child, fork, |from, to| {
+            packs.shipped_frames(from, to)
+        })
+        .map_err(|e| {
+            format!(
+                "whether {name} was promoted before cannot be read from this Vessel's shipped log ({e}): {again}"
+            )
+        })?;
+        if already {
+            return Ok(Acted::Done { before: true });
+        }
+        let log = match log {
+            Ok(l) => l,
+            Err(e) => {
+                return Ok(Acted::NotDone(format!(
+                    "the log of {name} cannot be read on this node: {e}"
+                )))
+            }
+        };
+        // The Promotion is shipped before anything is adopted, and the
+        // log does not ship past a Seal that is not shipped.
+        if let Some(last) = open.vessel.last_seal() {
+            if let Err(e) = self.host().shipped_seal(open.vessel.id(), SealAt::Last) {
+                return Err(format!(
+                    "this Vessel's newest Seal (lsn {}) is not shipped ({e}): nothing was recorded; {again} once it is",
+                    last.lsn.get()
+                ));
+            }
+        }
+        let (result, adopting) = crate::field::promote_fork(
+            &mut open.vessel,
+            &mut open.effects,
+            &log,
+            &name,
+            at.map(|l| l.get()),
+        );
+        if adopting {
+            // Its next run starts with the recovery again: the adoption.
+            open.ready = None;
+        }
+        match result {
+            PromoteResult::Promoted { seal, adopted } => {
+                eprintln!(
+                    "taso-wardend[{}] {}: promoted {name} at Seal lsn {seal} on an operator's request: {} effect(s) adopted; its files at the next start",
+                    self.config.warden.get(),
+                    id_hex(open.vessel.id()),
+                    adopted.len()
+                );
+                Ok(Acted::Done { before: false })
+            }
+            // Recorded and not finished: neither done nor not done.
+            PromoteResult::Refused { reason } if adopting => Err(reason),
+            PromoteResult::Refused { reason } => Ok(Acted::NotDone(reason)),
         }
     }
 
@@ -7428,6 +7516,12 @@ impl Hold for WardenHold {
                         )),
                     }
                 };
+                node.log_act(self.id, &act, peer, &r);
+                let _ = tx.send(r);
+            }
+            // An operator's promotion (D116, S6-c (c)): no agent runs.
+            Job::Act(act @ Act::Promote { child, at, .. }, peer, tx) => {
+                let r = node.promote_open(open, child, at);
                 node.log_act(self.id, &act, peer, &r);
                 let _ = tx.send(r);
             }
