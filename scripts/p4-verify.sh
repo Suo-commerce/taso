@@ -834,6 +834,77 @@ RC=0; wait "$BG_WARDEN" || RC=$?
 BG_WARDEN=
 expect "node 1: exit 0" is "$RC" 0
 
+say "17. a promotion by request: asked while pp's agent runs; asked once it has exited, of a fork pp has sealed past; then of a fork made at pp's newest Seal, after that fork's own agent ran, on a Warden that does not list pp; then pp is listed again (predict: not done while the agent runs; not done once pp sealed again; done for the fork at its newest Seal, and done before when asked again; its sibling is not done; the fork's files are adopted when pp is next opened, and its agent runs on them)"
+vconf pp 'exit 0'
+vconf q8 'exit 0'
+config 1 "$W/s6-3a.json" \
+    "$(vessel pp 32 "$(runtime_json 8 1000), \"forks\": {\"slots\": [33, 34]}")" \
+    "$(vessel q8 35 "$(runtime_json 30 1000)")"
+env timeout 600 "$BIN/taso-wardend" "$W/s6-3a.json" >"$W/out/17-s6-3a.out" 2>"$W/out/17-s6-3a.err" &
+BG_WARDEN=$!
+for _ in $(seq 300); do
+    grep -q '\] pp: dataset ' "$W/out/17-s6-3a.err" 2>/dev/null && break
+    sleep 0.2
+done
+sleep 3
+ctl 17 fork1 "$W/s6-3a.json" fork pp
+expect "a fork while pp runs: exit 0" is "$R" 0
+ctl 17 prom1 "$W/s6-3a.json" promote pp pp-fork-33
+expect "its promotion while pp's agent runs: exit 1" is "$R" 1
+expect "not done: the agent runs" is "$(grep -c '"not_done": *"the agent of Vessel [0-9a-f]* runs' "$W/out/17.prom1" || true)" 1
+for _ in $(seq 300); do
+    grep -q '\] pp: agent exited ok' "$W/out/17-s6-3a.err" 2>/dev/null && break
+    sleep 0.2
+done
+sleep 3
+ctl 17 prom2 "$W/s6-3a.json" promote pp pp-fork-33
+expect "asked once the agent has exited: exit 1" is "$R" 1
+expect "not done: pp sealed again since that fork" is "$(grep -c '"not_done": *"[^"]*sealed again' "$W/out/17.prom2" || true)" 1
+# A fork at pp's newest Seal: pp takes no Seal after it.
+ctl 17 fork2 "$W/s6-3a.json" fork pp
+expect "a fork of pp, idle: in slot 34" is "$(jget 17 fork2 'd["forked"]["uid_slot"]')" 34
+P2=$(jget 17 fork2 'd["forked"]["child"]')
+RC=0; wait "$BG_WARDEN" || RC=$?
+BG_WARDEN=
+expect "node 1: exit 0" is "$RC" 0
+# The fork's agent runs and seals; pp is not listed and stays as it was.
+vconf pp-fork-34 'exit 0'
+vconf q9 'exit 0'
+config 1 "$W/s6-3b.json" \
+    "$(vessel pp-fork-34 34 "$(runtime_json 2 200)")" \
+    "$(vessel q9 36 "$(runtime_json 25 1000)")"
+env timeout 600 "$BIN/taso-wardend" "$W/s6-3b.json" >"$W/out/17-s6-3b.out" 2>"$W/out/17-s6-3b.err" &
+BG_WARDEN=$!
+for _ in $(seq 300); do
+    grep -q '\] pp-fork-34: agent exited ok' "$W/out/17-s6-3b.err" 2>/dev/null && break
+    sleep 0.2
+done
+sleep 3
+expect "the fork's agent ran to its end" is "$(count 17-s6-3b.err '\] pp-fork-34: agent exited ok')" 1
+PP=$(dataset_of 17-s6-3a pp); PP=${PP##*/v-}
+P1=$(jget 17 fork1 'd["forked"]["child"]')
+ctl 17 prom3 "$W/s6-3b.json" promote "$PP" "$P2"
+expect "the promotion of the fork at pp's newest Seal: exit 0" is "$R" 0
+expect "done, not before" is "$(jget 17 prom3 '(d["done"], d["before"])')" "(True, False)"
+ctl 17 prom4 "$W/s6-3b.json" promote "$PP" "$P2"
+expect "asked again: done before" is "$(jget 17 prom4 '(d["done"], d["before"])')" "(True, True)"
+ctl 17 prom5 "$W/s6-3b.json" promote "$PP" "$P1"
+expect "its sibling: exit 1, not done" is "$R $(grep -c '"not_done"' "$W/out/17.prom5" || true)" "1 1"
+ctl 17 prom6 "$W/s6-3b.json" promote "$PP" "$PP"
+expect "a Vessel that is no fork of pp: not done" is "$(grep -c '"not_done"' "$W/out/17.prom6" || true)" 1
+expect "the Warden logged the promotion" is "$(count 17-s6-3b.err "\] $PP: promoted $P2 at Seal lsn [0-9]* on an operator's request")" 1
+RC=0; wait "$BG_WARDEN" || RC=$?
+BG_WARDEN=
+expect "node 1: exit 0" is "$RC" 0
+# pp, listed again: the start adopts the fork's files, then its agent runs.
+config 1 "$W/s6-3c.json" \
+    "$(vessel pp 32 "$(runtime_json 1 50), \"forks\": {\"slots\": [33, 34]}")"
+wardend 17-s6-3c 1 "$W/s6-3c.json"
+expect "node 1: exit 0" is "$RC" 0
+# Adopted where pp was next opened: for the request asked again, or here.
+expect "pp adopted the fork's files, once" is "$(cat "$W/out/17-s6-3b.err" "$W/out/17-s6-3c.err" | grep -c ": adopted the files of $P2 at its Seal lsn [0-9]*: the adoption Seal" || true)" 1
+expect "pp's agent ran on them to its end" is "$(count 17-s6-3c.err '\] pp: agent exited ok')" 1
+
 # ── Result ──────────────────────────────────────────────────────────
 
 echo
