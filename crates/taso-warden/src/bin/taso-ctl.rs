@@ -136,6 +136,11 @@
 //!   parent's entry gives for forks.  The child is made and holds its
 //!   effects; its agent runs when a source lists it, under the subject and
 //!   uid slot the answer gives.  Asked again, it makes another child.
+//! - `promote <parent> <child> [--at LSN]`: the parent adopts its fork's
+//!   futures as of the child's Seal (left out: its newest).  Done when no
+//!   agent of the parent runs; its files are the child's at its next
+//!   start.  Not done while its agent runs (a running agent promotes its
+//!   own fork), or once the parent has sealed again since the fork.
 //! - `takeover <vessel> --holder N --epoch N`: this Warden takes the
 //!   Vessel over from exactly that holding (`status` and a refused start
 //!   name it).  The Vessel must be listed here.
@@ -199,6 +204,7 @@ const USAGE: &str = "usage: taso-ctl init [--data DIR] [--size-gib N] [--rootfs 
        taso-ctl deny <vessel> <op> [reason...] [--config PATH]
        taso-ctl resolve <vessel> <op> applied|not-applied|unknown <reason...> [--config PATH]
        taso-ctl fork <parent> [--at LSN] [--config PATH]
+       taso-ctl promote <parent> <child> [--at LSN] [--config PATH]
        taso-ctl takeover <vessel> --holder N --epoch N [--config PATH]
        taso-ctl nominate <vessel> [--seal LSN] [--exclude CLASS]... [--config PATH]
        taso-ctl purge <vessel> [--config PATH]
@@ -256,7 +262,9 @@ fn main() -> ExitCode {
         Some("approve") => decide(&args[1..], true),
         Some("deny") => decide(&args[1..], false),
         Some("resolve") => resolve(&args[1..]),
-        Some(c @ ("fork" | "takeover" | "nominate" | "purge")) => control(c, &args[1..]),
+        Some(c @ ("fork" | "promote" | "takeover" | "nominate" | "purge")) => {
+            control(c, &args[1..])
+        }
         Some("block-log") if args.get(1).map(String::as_str) == Some("pair") => {
             block_log_pair(&args[2..])
         }
@@ -1236,12 +1244,13 @@ fn act_of(
     use taso_core::envelope::Lsn;
     use taso_warden::decidesrv::Act;
     let allowed: &[&str] = match cmd {
-        "fork" => &["--at"],
+        "fork" | "promote" => &["--at"],
         "takeover" => &["--holder", "--epoch"],
         "nominate" => &["--seal", "--exclude"],
         _ => &[],
     };
     let mut name = None;
+    let mut child = None;
     let mut flags: Vec<(&str, &str)> = Vec::new();
     let mut it = rest.iter();
     while let Some(&a) = it.next() {
@@ -1254,7 +1263,13 @@ fn act_of(
                 return Err(format!("{a} is given twice"));
             }
             flags.push((a, v));
-        } else if name.replace(a).is_some() {
+        } else if name.is_none() {
+            name = Some(a);
+        } else if cmd == "promote" && child.is_none() {
+            child = Some(a);
+        } else if cmd == "promote" {
+            return Err("promote takes two Vessels: the parent and its fork".to_string());
+        } else {
             return Err(format!("{cmd} takes one Vessel"));
         }
     }
@@ -1273,6 +1288,11 @@ fn act_of(
     Ok(match cmd {
         "fork" => Act::Fork {
             parent: id,
+            at: number("--at")?.map(Lsn::new),
+        },
+        "promote" => Act::Promote {
+            parent: id,
+            child: vessel(child.ok_or("promote needs the fork too: its name or its id")?)?,
             at: number("--at")?.map(Lsn::new),
         },
         "takeover" => Act::Takeover {
@@ -1626,6 +1646,23 @@ mod tests {
                 at: Some(Lsn::new(7))
             })
         );
+        assert_eq!(
+            act("promote", &["p", "--at", "5", "p"]),
+            Ok(Act::Promote {
+                parent: id,
+                child: id,
+                at: Some(Lsn::new(5))
+            })
+        );
+        assert!(act("promote", &["p"])
+            .unwrap_err()
+            .contains("needs the fork too"));
+        assert!(act("promote", &["p", "p", "p"])
+            .unwrap_err()
+            .contains("takes two Vessels"));
+        assert!(act("promote", &["p", "q"])
+            .unwrap_err()
+            .contains("is not a Vessel"));
         assert_eq!(
             act("takeover", &["p", "--holder", "2", "--epoch", "9"]),
             Ok(Act::Takeover {
