@@ -48,6 +48,7 @@ pub mod segment;
 pub mod ship;
 pub mod source;
 pub mod source_kube;
+pub mod status;
 pub mod status_kube;
 pub mod storage;
 pub mod submit;
