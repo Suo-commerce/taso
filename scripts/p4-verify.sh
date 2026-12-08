@@ -724,6 +724,11 @@ for _ in $(seq 300); do
     sleep 0.2
 done
 sleep 5
+# Asked first, while both slots are free: it is the Seal that is refused,
+# and no slot is taken by it.
+ctl 15 fork0 "$W/s6-1.json" fork cp --at 999999
+expect "a fork from a Seal that is not there: exit 1" is "$R" 1
+expect "not done: the Seal, not the slots" is "$(grep -c '"not_done": *"fork of' "$W/out/15.fork0" || true)" 1
 ctl 15 fork1 "$W/s6-1.json" fork cp
 expect "the first fork: exit 0" is "$R" 0
 expect "it names its child in slot 26" is "$(jget 15 fork1 '(d["forked"]["subject"], d["forked"]["uid_slot"])')" "('cp-fork-26', 26)"
@@ -734,8 +739,6 @@ F2=$(jget 15 fork2 'd["forked"]["child"]')
 ctl 15 fork3 "$W/s6-1.json" fork cp
 expect "a third: exit 1" is "$R" 1
 expect "not done: no fork slot left" is "$(grep -c '"not_done": *"no fork slot left' "$W/out/15.fork3" || true)" 1
-ctl 15 fork4 "$W/s6-1.json" fork cp --at 999999
-expect "a Seal that is not there: not done" is "$(grep -c '"not_done"' "$W/out/15.fork4" || true)" 1
 # The Seal the first fork was made from: shipped, and named, so that the
 # same nomination can be asked twice.
 S1=$(jget 15 fork1 'd["forked"]["seal"]')
@@ -752,7 +755,7 @@ BG_WARDEN=
 expect "node 1: exit 0" is "$RC" 0
 expect "the Warden logged each request with its peer" is "$(count 15-s6-1.err 'control request .* from uid 0 pid [0-9]*: ')" 7
 expect "no agent was run for a fork" is "$(count 15-s6-1.err '\] cp-fork-2[67]: ')" 0
-expect "cp finished Exit { code: 0 }" is "$(grep -c '^cp: .*Exit { code: 0 }' "$W/out/15-s6-1.out" || true)" 1
+expect "cp's agent ran to its end" is "$(count 15-s6-1.err '\] cp: agent exited ok')" 1
 # The first fork, listed: it runs like any Vessel.  The second, not listed:
 # purged on request.  cp, not listed now: not purged while a fork of it lives.
 vconf cp-fork-26 'exit 0'
@@ -766,7 +769,7 @@ for _ in $(seq 300); do
     grep -q '^cp-fork-26: ' "$W/out/15-s6-1b.out" 2>/dev/null && break
     sleep 0.2
 done
-expect "the listed fork ran to Exit { code: 0 }" is "$(grep -c '^cp-fork-26: .*Exit { code: 0 }' "$W/out/15-s6-1b.out" || true)" 1
+expect "the listed fork's agent ran to its end" is "$(count 15-s6-1b.err '\] cp-fork-26: agent exited ok')" 1
 CP=$(dataset_of 15-s6-1 cp); CP=${CP##*/v-}
 ctl 15 purge2 "$W/s6-1b.json" purge "$CP"
 expect "a purge of cp while its forks live: exit 1" is "$R" 1
