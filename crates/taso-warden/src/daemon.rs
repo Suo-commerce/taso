@@ -4896,7 +4896,17 @@ impl Node {
             .map(|p| p.seal)
             .ok_or_else(|| format!("the fork {name:?} has no parent in its Lineage"))?;
         drop(child);
-        Ok((ForksConf::child(vc, slot, seal), seal))
+        let made = ForksConf::child(vc, slot, seal);
+        // The parent's status record names the child in its slot now,
+        // also while the parent's agent runs (nothing else of the record
+        // is read again here).
+        if let Some(mut r) = self.status.one(vessel.id()) {
+            if let Some(f) = r.forks.iter_mut().find(|(s, _)| *s == slot) {
+                f.1 = Some(made.id());
+                self.status.put(r);
+            }
+        }
+        Ok((made, seal))
     }
 
     /// Do `act` on `vessel`, which is open on its owner's thread, with
