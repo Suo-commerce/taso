@@ -5034,6 +5034,16 @@ impl Node {
                 )))
             }
         };
+        // A fork takes its first Seal when its agent first runs: one that
+        // never ran has none, and the operator is told that, not only
+        // that a Seal could not be proven.
+        if at.is_none() {
+            if let Err(e @ VesselError::ParentNotProven(_)) = log.prove(SealAt::Last) {
+                return Ok(Acted::NotDone(format!(
+                    "the fork {name} has no Seal that can be promoted ({e}): a fork that has never run has none yet"
+                )));
+            }
+        }
         // The Promotion is shipped before anything is adopted, and the
         // log does not ship past a Seal that is not shipped.
         if let Some(last) = open.vessel.last_seal() {
