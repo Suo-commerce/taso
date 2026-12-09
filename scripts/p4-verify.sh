@@ -877,7 +877,7 @@ RC=0; wait "$BG_WARDEN" || RC=$?
 BG_WARDEN=
 expect "node 1: exit 0" is "$RC" 0
 
-say "17. a promotion by request: asked while pp's agent runs; asked once it has exited, of a fork pp has sealed past; then of a fork made at pp's newest Seal, after that fork's own agent ran, on a Warden that does not list pp; then pp is listed again (predict: not done while the agent runs; not done once pp sealed again; done for the fork at its newest Seal, and done before when asked again; its sibling is not done; the fork's files are adopted when pp is next opened, and its agent runs on them)"
+say "17. a promotion by request: asked while pp's agent runs; asked once it has exited, of a fork that never ran; then of a fork made at pp's newest Seal, after that fork's own agent ran, on a Warden that does not list pp; then pp is listed again (predict: not done while the agent runs; not done for a fork with no Seal of its own; done for the fork at its newest Seal, and done before when asked again; its sibling is not done; the fork's files are adopted when pp is next opened, and its agent runs on them)"
 vconf pp 'exit 0'
 vconf q8 'exit 0'
 config 1 "$W/s6-3a.json" \
@@ -902,7 +902,10 @@ done
 sleep 3
 ctl 17 prom2 "$W/s6-3a.json" promote pp pp-fork-33
 expect "asked once the agent has exited: exit 1" is "$R" 1
-expect "not done: pp sealed again since that fork" is "$(grep -c '"not_done": *"[^"]*sealed again' "$W/out/17.prom2" || true)" 1
+# That fork never ran: it has no Seal of its own to promote, which the
+# Warden finds before it compares pp's newest Seal with the fork's (pp has
+# sealed past it too: that refusal is held by a unit test in field.rs).
+expect "not done: the fork has no Seal to promote" is "$(grep -c '"not_done": *"cannot prove the Seal: no accepted Seal' "$W/out/17.prom2" || true)" 1
 # A fork at pp's newest Seal: pp takes no Seal after it.
 ctl 17 fork2 "$W/s6-3a.json" fork pp
 expect "a fork of pp, idle: in slot 34" is "$(jget 17 fork2 'd["forked"]["uid_slot"]')" 34
