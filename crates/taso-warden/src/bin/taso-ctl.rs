@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! taso-ctl init [--data DIR] [--size-gib N] [--rootfs DIR] [--force]
-//! taso-ctl status [<warden-config>]
+//! taso-ctl status [<vessel>] [--json] [--config PATH]
 //! taso-ctl demo [--config PATH]
 //! taso-ctl proposals <vessel> [--config PATH]
 //! taso-ctl approve <vessel> <op> [--config PATH]
@@ -52,6 +52,28 @@
 //! branch on this node ("on this node", "not made", or "?" when the block
 //! log does not answer), so a host that sees a process's uid can tell
 //! whose it is.
+//!
+//! Then it asks the Warden on its control socket for its status records
+//! (spec D115 item 6; step 7 of the Warden as a service) and prints one
+//! line per Vessel the Warden holds, has refused or failed to start: its
+//! state (`closed`, `open`, `running`, `fenced`, `refused`, `failed`, with
+//! why for the last three), who holds it and at what epoch, its newest
+//! Seal and how far it is shipped, and its counts of actions.  A record
+//! is what the Vessel's owner last wrote: the Warden asks no owner for
+//! this.  The count of held actions is taken from the Vessel's log while
+//! no agent runs, so for a `running` Vessel it is the count from the
+//! run's start and the line says so (S7-c (b)): `proposals` has them as
+//! they are.  A Warden that does not answer is said in one line; the rest
+//! is printed as before.
+//!
+//! - `status <vessel>`: that Vessel's record alone, a field a line.
+//!   Exit 1 if the Warden has no record of it or does not answer.
+//! - `--json`: only the records, one JSON object a line, in Vessel id
+//!   order (with `<vessel>`: one line, or none).  For scripts.  Its
+//!   `held_at` is `"now"` or `"run_start"`.  Exit 1 if the Warden does
+//!   not answer.
+//! - `status <path>` (an argument with a `/` in it, or ending `.json`)
+//!   is the config's path, as this command took it before.
 //!
 //! # `demo`
 //!
@@ -197,7 +219,7 @@ use taso_warden::daemon::{Config, CoordConf};
 use taso_warden::explain::{explain, Subject};
 
 const USAGE: &str = "usage: taso-ctl init [--data DIR] [--size-gib N] [--rootfs DIR] [--force]
-       taso-ctl status [<warden-config>]
+       taso-ctl status [<vessel>] [--json] [--config PATH]
        taso-ctl demo [--config PATH]
        taso-ctl proposals <vessel> [--config PATH]
        taso-ctl approve <vessel> <op> [--config PATH]
@@ -256,7 +278,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("init") => init(&args[1..]),
-        Some("status") => status(args.get(1).map(String::as_str)),
+        Some("status") => status(&args[1..]),
         Some("demo") => demo(&args[1..]),
         Some("proposals") => proposals(&args[1..]),
         Some("approve") => decide(&args[1..], true),
@@ -723,12 +745,58 @@ fn modprobe(module: &str) -> Result<(), String> {
 
 // ── status ────────────────────────────────────────────────────────────
 
-fn status(config_path: Option<&str>) -> ExitCode {
-    let path = config_path.unwrap_or(CONFIG);
+fn status(args: &[String]) -> ExitCode {
+    use taso_warden::decidesrv::DeciderClient;
+    let (name, json, path) = match status_args(args) {
+        Ok(a) => a,
+        Err(e) => return usage(&e),
+    };
     let config = match read_config(path) {
         Ok(c) => c,
         Err(e) => return usage(&format!("{path}: {e}")),
     };
+    let vessel = match name.map(|n| vessel_of(&config, n)).transpose() {
+        Ok(v) => v,
+        Err(e) => return usage(&e),
+    };
+    // The Warden's records: one Vessel's, or all.
+    let control = &config.decider.socket;
+    let records = DeciderClient::connect(control)
+        .map_err(|e| e.to_string())
+        .and_then(|mut c| match vessel {
+            Some(v) => Ok(c.status(v)?.into_iter().collect::<Vec<_>>()),
+            None => c.status_all(),
+        });
+    if json || vessel.is_some() {
+        return match records {
+            Ok(records) => {
+                for r in &records {
+                    if json {
+                        println!("{}", record_json(r));
+                    } else {
+                        for line in record_lines(r) {
+                            println!("{line}");
+                        }
+                    }
+                }
+                if vessel.is_some() && records.is_empty() {
+                    eprintln!(
+                        "taso-ctl: the Warden has no record of {}: it holds, lists or has refused no such Vessel since it started",
+                        name.unwrap_or_default()
+                    );
+                    return ExitCode::from(1);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!(
+                    "taso-ctl: the Warden did not answer at {}: {e}",
+                    control.display()
+                );
+                ExitCode::from(1)
+            }
+        };
+    }
     let rcu = std::fs::read_to_string(RCU)
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| "?".into());
@@ -786,6 +854,22 @@ fn status(config_path: Option<&str>) -> ExitCode {
     for line in uid_slots(&config, names.as_ref()) {
         println!("{line}");
     }
+    match &records {
+        Ok(records) => {
+            println!(
+                "warden: answering at {}; {} Vessel(s) on record",
+                control.display(),
+                records.len()
+            );
+            for r in records {
+                println!("  {}", record_line(r));
+            }
+        }
+        Err(e) => println!(
+            "warden: not answering at {} ({e}); start it: taso-wardend {path}",
+            control.display()
+        ),
+    }
     match answer.map(|(st, _)| st) {
         Ok(st) => {
             let get = |k: &str| st.get(k).cloned().unwrap_or_else(|| "?".into());
@@ -812,6 +896,208 @@ fn status(config_path: Option<&str>) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// `status`'s arguments: `[<vessel>] [--json] [--config PATH]`, and the
+/// form it had before, `status <config path>` (an argument with a `/` or
+/// ending `.json` is a path, never a Vessel).
+fn status_args(args: &[String]) -> Result<(Option<&str>, bool, &str), String> {
+    let (rest, path) = config_arg(args)?;
+    let json = rest.contains(&"--json");
+    let rest: Vec<&str> = rest.into_iter().filter(|a| *a != "--json").collect();
+    if let Some(flag) = rest.iter().find(|a| a.starts_with("--")) {
+        return Err(format!("status takes no {flag}"));
+    }
+    let is_path = |a: &str| a.contains('/') || a.ends_with(".json");
+    match rest[..] {
+        [] => Ok((None, json, path)),
+        [a] if is_path(a) && path == CONFIG && !args.iter().any(|x| x == "--config") => {
+            Ok((None, json, a))
+        }
+        [a] if is_path(a) => Err(format!("{a} is a path, and --config is given too")),
+        [a] => Ok((Some(a), json, path)),
+        _ => Err("status takes one Vessel at most".into()),
+    }
+}
+
+/// Whether a record's count of held actions is the run's start's: a
+/// running Vessel's is (S7-c (b)).
+fn held_at_run_start(r: &taso_core::decider::StatusItem) -> bool {
+    r.state == taso_core::decider::VesselState::Running
+}
+
+/// A status record as one JSON object (`status --json`): every field,
+/// `null` where the record has none.
+fn record_json(r: &taso_core::decider::StatusItem) -> serde_json::Value {
+    json!({
+        "vessel": hex(r.vessel.as_bytes()),
+        "subject": r.subject,
+        "uid_slot": r.uid_slot,
+        "state": r.state.name(),
+        "why": r.why,
+        "holder": r.holding.map(|(h, _)| h),
+        "epoch": r.holding.map(|(_, e)| e),
+        "last_seal": r.last_seal.map(|(lsn, turn)| json!({"lsn": lsn.get(), "turn": turn})),
+        "shipped": r.shipped.map(|l| l.get()),
+        "last_run": r.last_run.as_ref().map(|l| json!({
+            "start": l.start.name(),
+            "agent": l.agent_ok.map(|ok| if ok { "ok" } else { "failed" }),
+            "stopped": l.stopped,
+            "fenced": l.fenced,
+            "birth_seal": l.birth_seal.map(|s| s.get()),
+            "reset_to": l.reset_to.map(|s| s.get()),
+            "discarded_blocks": l.discarded_blocks,
+        })),
+        "forks": r.forks.iter().map(|(slot, child)| json!({
+            "uid_slot": slot,
+            "child": child.map(|c| hex(c.as_bytes())),
+        })).collect::<Vec<_>>(),
+        "held": r.held,
+        "held_at": if held_at_run_start(r) { "run_start" } else { "now" },
+        "unanswered": r.unanswered,
+        "obligations": r.obligations,
+    })
+}
+
+/// The record's name: its subject, or its id where no source lists it.
+fn record_name(r: &taso_core::decider::StatusItem) -> String {
+    r.subject
+        .clone()
+        .unwrap_or_else(|| hex(r.vessel.as_bytes()))
+}
+
+fn held_text(r: &taso_core::decider::StatusItem) -> String {
+    format!(
+        "held {}{}",
+        r.held,
+        if held_at_run_start(r) {
+            " (at the run's start)"
+        } else {
+            ""
+        }
+    )
+}
+
+/// A status record as one line of `status`.
+fn record_line(r: &taso_core::decider::StatusItem) -> String {
+    let mut line = format!("{}: {}", record_name(r), r.state.name());
+    if !r.why.is_empty() {
+        line.push_str(&format!(" ({})", r.why));
+    }
+    if let Some((holder, epoch)) = r.holding {
+        line.push_str(&format!("; Warden {holder}, epoch {epoch}"));
+    }
+    match (r.last_seal, r.shipped) {
+        (Some((lsn, turn)), shipped) => line.push_str(&format!(
+            "; Seal lsn {} (turn {turn}), shipped {}",
+            lsn.get(),
+            shipped.map_or("nothing".to_string(), |s| format!("to lsn {}", s.get()))
+        )),
+        (None, Some(s)) => line.push_str(&format!("; no Seal, shipped to lsn {}", s.get())),
+        (None, None) if r.holding.is_some() => line.push_str("; no Seal"),
+        (None, None) => {}
+    }
+    if r.holding.is_some() {
+        line.push_str(&format!(
+            "; actions: {}, unanswered {}, open obligations {}",
+            held_text(r),
+            r.unanswered,
+            r.obligations
+        ));
+    }
+    line
+}
+
+/// A status record a field a line (`status <vessel>`).
+fn record_lines(r: &taso_core::decider::StatusItem) -> Vec<String> {
+    let none = || "none".to_string();
+    let mut out = vec![
+        format!("vessel: {}", hex(r.vessel.as_bytes())),
+        format!(
+            "subject: {}",
+            r.subject
+                .clone()
+                .unwrap_or_else(|| "none (no source lists it)".into())
+        ),
+        format!(
+            "uid slot: {}",
+            r.uid_slot.map_or_else(none, |s| s.to_string())
+        ),
+        format!(
+            "state: {}{}",
+            r.state.name(),
+            if r.why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", r.why)
+            }
+        ),
+        format!(
+            "held by: {}",
+            r.holding.map_or_else(
+                || "not opened here".to_string(),
+                |(h, e)| format!("Warden {h}, epoch {e}")
+            )
+        ),
+        format!(
+            "newest Seal: {}",
+            r.last_seal
+                .map_or_else(none, |(l, t)| format!("lsn {} (turn {t})", l.get()))
+        ),
+        format!(
+            "shipped: {}",
+            r.shipped
+                .map_or_else(|| "nothing".to_string(), |l| format!("to lsn {}", l.get()))
+        ),
+        format!(
+            "last run: {}",
+            r.last_run.as_ref().map_or_else(
+                || "none since the Warden started".to_string(),
+                |l| {
+                    let mut t = format!(
+                        "started by {}; agent {}",
+                        l.start.name(),
+                        match l.agent_ok {
+                            Some(true) => "exited ok",
+                            Some(false) => "failed",
+                            None => "did not run",
+                        }
+                    );
+                    if l.stopped {
+                        t.push_str("; stopped");
+                    }
+                    if l.fenced {
+                        t.push_str("; fenced");
+                    }
+                    if let Some(b) = l.birth_seal {
+                        t.push_str(&format!("; birth Seal lsn {}", b.get()));
+                    }
+                    if let Some(to) = l.reset_to {
+                        t.push_str(&format!(
+                            "; reset to the Seal at lsn {}{}",
+                            to.get(),
+                            l.discarded_blocks
+                                .map_or(String::new(), |b| format!(", {b} block(s) discarded"))
+                        ));
+                    }
+                    t
+                }
+            )
+        ),
+    ];
+    if r.forks.is_empty() {
+        out.push("fork slots: none".into());
+    }
+    for (slot, child) in &r.forks {
+        out.push(format!(
+            "fork slot {slot}: {}",
+            child.map_or_else(|| "free".to_string(), |c| hex(c.as_bytes()))
+        ));
+    }
+    out.push(format!("actions: {}", held_text(r)));
+    out.push(format!("actions: unanswered {}", r.unanswered));
+    out.push(format!("actions: open obligations {}", r.obligations));
+    out
 }
 
 /// The uid slots as `status` says them (F-a (a)): a heading, then one
@@ -1716,6 +2002,136 @@ mod tests {
             "is given twice",
         );
         refused("purge", &["p", "--at", "1"], "purge takes no --at");
+    }
+
+    /// Step 7: `status` takes a Vessel, `--json` and `--config` in any
+    /// order; a lone argument that is a path is the config, as before;
+    /// two Vessels, an unknown flag, or a path beside `--config` are
+    /// refused.
+    #[test]
+    fn status_reads_its_arguments() {
+        let a = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let args = a(&[]);
+        assert_eq!(status_args(&args), Ok((None, false, CONFIG)));
+        let args = a(&["--json", "demo", "--config", "c.json"]);
+        assert_eq!(status_args(&args), Ok((Some("demo"), true, "c.json")));
+        let args = a(&["/etc/taso/warden.json"]);
+        assert_eq!(
+            status_args(&args),
+            Ok((None, false, "/etc/taso/warden.json"))
+        );
+        let args = a(&["w.json", "--json"]);
+        assert_eq!(status_args(&args), Ok((None, true, "w.json")));
+        let args = a(&["w.json", "--config", "c.json"]);
+        assert!(status_args(&args).unwrap_err().contains("is a path"));
+        let args = a(&["a", "b"]);
+        assert!(status_args(&args)
+            .unwrap_err()
+            .contains("one Vessel at most"));
+        let args = a(&["a", "--all"]);
+        assert!(status_args(&args).unwrap_err().contains("no --all"));
+    }
+
+    /// Step 7: a status record as `status` prints it.  A running Vessel's
+    /// held count is said to be the run's start's, in the line, in the
+    /// full form and in JSON (S7-c (b)); a Vessel no source lists goes by
+    /// its id; a refused entry's line is its state and why; JSON has every
+    /// field, `null` where the record has none.
+    #[test]
+    fn a_status_record_is_printed_with_what_its_held_count_is_worth() {
+        use taso_core::decider::{HowStarted, LastRun, StatusItem, VesselState};
+        use taso_core::envelope::{ChronicleId, Lsn};
+        let child = ChronicleId::from_bytes([9; 16]);
+        let mut r = StatusItem {
+            vessel: ChronicleId::from_bytes([1; 16]),
+            subject: Some("demo".into()),
+            uid_slot: Some(1),
+            state: VesselState::Running,
+            why: String::new(),
+            holding: Some((1, 4)),
+            last_seal: Some((Lsn::new(40), 7)),
+            shipped: Some(Lsn::new(38)),
+            last_run: None,
+            forks: vec![(2, Some(child)), (3, None)],
+            held: 2,
+            unanswered: 1,
+            obligations: 0,
+        };
+        assert_eq!(
+            record_line(&r),
+            "demo: running; Warden 1, epoch 4; Seal lsn 40 (turn 7), shipped to lsn 38; \
+             actions: held 2 (at the run's start), unanswered 1, open obligations 0"
+        );
+        let j = record_json(&r);
+        assert_eq!(j["held"], 2);
+        assert_eq!(j["held_at"], "run_start");
+        assert_eq!(j["state"], "running");
+        assert_eq!(j["last_seal"], json!({"lsn": 40, "turn": 7}));
+        assert_eq!(j["last_run"], serde_json::Value::Null);
+        assert_eq!(
+            j["forks"],
+            json!([{"uid_slot": 2, "child": hex(child.as_bytes())}, {"uid_slot": 3, "child": null}])
+        );
+        assert!(record_lines(&r).contains(&"actions: held 2 (at the run's start)".to_string()));
+
+        r.state = VesselState::Open;
+        r.last_run = Some(LastRun {
+            start: HowStarted::Open,
+            agent_ok: Some(true),
+            stopped: false,
+            fenced: false,
+            birth_seal: None,
+            reset_to: Some(Lsn::new(40)),
+            discarded_blocks: Some(3),
+        });
+        assert!(record_line(&r).contains("actions: held 2, unanswered 1"));
+        let j = record_json(&r);
+        assert_eq!(j["held_at"], "now");
+        assert_eq!(j["last_run"]["agent"], "ok");
+        assert_eq!(j["last_run"]["reset_to"], 40);
+        let lines = record_lines(&r);
+        assert!(lines.contains(&"actions: held 2".to_string()), "{lines:?}");
+        assert!(lines.contains(
+            &"last run: started by open; agent exited ok; reset to the Seal at lsn 40, 3 block(s) discarded"
+                .to_string()
+        ));
+        assert!(lines.contains(&format!("fork slot 2: {}", hex(child.as_bytes()))));
+        assert!(lines.contains(&"fork slot 3: free".to_string()));
+
+        // Refused: nothing of it was opened.
+        let refused = StatusItem {
+            vessel: ChronicleId::from_bytes([2; 16]),
+            subject: Some("b".into()),
+            uid_slot: None,
+            state: VesselState::Refused,
+            why: "its uid slot is another Vessel's".into(),
+            holding: None,
+            last_seal: None,
+            shipped: None,
+            last_run: None,
+            forks: vec![],
+            held: 0,
+            unanswered: 0,
+            obligations: 0,
+        };
+        assert_eq!(
+            record_line(&refused),
+            "b: refused (its uid slot is another Vessel's)"
+        );
+        let j = record_json(&refused);
+        assert_eq!(j["holder"], serde_json::Value::Null);
+        assert_eq!(j["uid_slot"], serde_json::Value::Null);
+        assert_eq!(j["why"], "its uid slot is another Vessel's");
+        // No source lists it: its id is its name.
+        let mut by_id = refused.clone();
+        by_id.subject = None;
+        by_id.state = VesselState::Open;
+        by_id.why = String::new();
+        by_id.holding = Some((1, 2));
+        assert!(record_line(&by_id).starts_with(&format!(
+            "{}: open; Warden 1, epoch 2; no Seal",
+            hex(&[2; 16])
+        )));
     }
 
     /// What a control command prints, and its exit: done (now or before)
