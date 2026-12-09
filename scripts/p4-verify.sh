@@ -905,7 +905,7 @@ expect "asked once the agent has exited: exit 1" is "$R" 1
 # That fork never ran: it has no Seal of its own to promote, which the
 # Warden finds before it compares pp's newest Seal with the fork's (pp has
 # sealed past it too: that refusal is held by a unit test in field.rs).
-expect "not done: the fork has no Seal to promote" is "$(grep -c '"not_done": *"cannot prove the Seal: no accepted Seal' "$W/out/17.prom2" || true)" 1
+expect "not done: the fork has no Seal to promote" is "$(grep -c '"not_done": *"the fork [0-9a-f]* has no Seal that can be promoted' "$W/out/17.prom2" || true)" 1
 # A fork at pp's newest Seal: pp takes no Seal after it.
 ctl 17 fork2 "$W/s6-3a.json" fork pp
 expect "a fork of pp, idle: in slot 34" is "$(jget 17 fork2 'd["forked"]["uid_slot"]')" 34
