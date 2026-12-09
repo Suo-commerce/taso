@@ -204,7 +204,9 @@ use taso_core::contract::{
     ContractRecord, LogicalKey, NominatedBy, PathClass, Peer, TemplateRef, VerdictRequest,
 };
 use taso_core::coordlog::Submitted;
-use taso_core::decider::{PendingItem, RetryReason, VerdictAnswer};
+use taso_core::decider::{
+    HowStarted, LastRun, PendingItem, RetryReason, StatusItem, VerdictAnswer, VesselState,
+};
 use taso_core::model::WardenId;
 use taso_core::record::{Origin, TemplateAsked};
 use taso_field::protocol::{NominateResult, PromoteResult};
@@ -2114,6 +2116,10 @@ pub struct SealPublisher {
     /// Folds that failed (the publish stood; the next one tries again),
     /// and the last reason.
     pub fold_failures: (u64, Option<String>),
+    /// The lsn of the newest Seal this publisher shipped (0: none yet),
+    /// for the Vessel's status record: its owner reads it between the
+    /// agent's requests and asks nobody ([`Node::note_running`]).
+    pub shipped: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Closed segment files kept on local disk after a prune: the newest
@@ -2146,6 +2152,7 @@ impl AfterSeal<BlkLayers> for SealPublisher {
     fn after_seal(&mut self, vessel: &mut Vessel<BlkLayers>, seal: Position) -> Result<(), String> {
         self.publish(vessel, seal)?;
         self.published += 1;
+        self.shipped.fetch_max(seal.lsn.get(), Ordering::Relaxed);
         // What is shipped need not stay on local disk.  A failed prune
         // leaves the files in place; the next publish tries again.
         match vessel.prune(KEEP_CLOSED) {
@@ -2248,6 +2255,11 @@ struct NodeTick<'n, 's, 'e, 'j> {
     vc: &'n VesselConf,
     verif: &'n std::cell::RefCell<Verifications<'s, 'e>>,
     jobs: &'n Jobs<'j, WardenHold>,
+    /// The newest Seal this run shipped ([`SealPublisher::shipped`]).
+    shipped: Arc<std::sync::atomic::AtomicU64>,
+    /// What the Vessel's status record was last brought up to: its
+    /// newest Seal, the newest shipped, and the engine's two counts.
+    noted: Option<(Option<Lsn>, u64, usize, usize)>,
 }
 
 impl crate::field::Tick<BlkLayers> for NodeTick<'_, '_, '_, '_> {
@@ -2267,6 +2279,22 @@ impl crate::field::Tick<BlkLayers> for NodeTick<'_, '_, '_, '_> {
             // may be the case; a look is cheap.
             if look {
                 self.verif.borrow_mut().want();
+            }
+        }
+        // The status record follows the run (D115 item 6): four values
+        // compared, and a write only when one changed.
+        if let Some(fx) = effects.as_deref() {
+            let shipped = self.shipped.load(Ordering::Relaxed);
+            let now = (
+                vessel.last_seal().map(|p| p.lsn),
+                shipped,
+                fx.unanswered(),
+                fx.open_obligations().len(),
+            );
+            if self.noted != Some(now) {
+                self.noted = Some(now);
+                self.node
+                    .note_running(vessel, fx, (shipped != 0).then(|| Lsn::new(shipped)));
             }
         }
     }
@@ -2372,6 +2400,12 @@ fn held_here<E: fmt::Display>(
 }
 
 impl crate::decidesrv::Decide for NodeDecider {
+    /// What the owners and the Warden last wrote: no owner is asked
+    /// (S7-a (a)).
+    fn status(&self, vessel: Option<ChronicleId>) -> Result<Vec<StatusItem>, String> {
+        Ok(self.0.status(vessel))
+    }
+
     fn pending(&self) -> Result<Vec<PendingItem>, String> {
         let node = &*self.0;
         let mut items = Vec::new();
@@ -3898,6 +3932,11 @@ pub struct Node {
     /// The owners of this node's Vessels, by id (D115): each made when
     /// something first needs its Vessel ([`Node::owner_of`]).
     owners: std::sync::Mutex<std::collections::BTreeMap<[u8; 16], OwnerEntry>>,
+    /// The status record of each Vessel this Warden holds, has refused or
+    /// failed to start (D115 item 6): written by the Vessel's owner
+    /// ([`Node::note`]) and by the Warden for a Vessel with no owner here
+    /// ([`Node::note_refused`]); read by `Status` (S7-a (a)).
+    status: crate::status::Table,
     /// This node, for its owners' threads: set by [`Node::into_shared`].
     this: std::sync::Weak<Node>,
     /// Stand-ins for running sessions (tests of the decider's side).
@@ -4416,6 +4455,7 @@ impl Node {
             verifier_limits: crate::verify::VerifierLimits::default(),
             attempt_failpoint: crate::attempt::no_failpoints(),
             owners: Default::default(),
+            status: Default::default(),
             this: std::sync::Weak::new(),
             #[cfg(test)]
             sessions: Default::default(),
@@ -4647,6 +4687,173 @@ impl Node {
     /// Returns the child's entry (its subject and uid slot) and the Seal
     /// it was forked from.  `Err`: why not, for the one who asked;
     /// nothing was made.
+    /// The whole status record of the open Vessel, read from what its
+    /// owner has: called by the owner at a change of its state, and after
+    /// a request that changed an idle Vessel (never between a running
+    /// agent's requests: [`Node::note_running`]).  It reads the Vessel's
+    /// log for its held actions (S7-c (b)) and asks the coordinator for
+    /// the shipped anchor and whether each fork slot's child is born.
+    /// What cannot be read stays as the record before had it.  `last_run`
+    /// `None` keeps the last run the record before named.
+    #[allow(clippy::too_many_arguments)]
+    fn status_of(
+        &self,
+        entry: Option<&VesselConf>,
+        vessel: &Vessel<BlkLayers>,
+        effects: &Effects,
+        state: VesselState,
+        why: String,
+        last_run: Option<LastRun>,
+    ) -> StatusItem {
+        let id = vessel.id();
+        let before = self.status.one(id);
+        let host = self.host();
+        let forks = match entry.and_then(|vc| vc.forks.as_ref().map(|f| (vc, f))) {
+            None => Vec::new(),
+            Some((vc, forks)) => forks
+                .slots
+                .iter()
+                .map(|&slot| {
+                    let child = vessel_id(
+                        vc.namespace,
+                        ForksConf::child_name(&vc.subject, slot).as_bytes(),
+                    );
+                    let born = match host.is_born(child) {
+                        Ok(born) => born,
+                        // As the record before had this slot.
+                        Err(_) => before.as_ref().is_some_and(|b| {
+                            b.forks.iter().any(|(s, c)| *s == slot && c.is_some())
+                        }),
+                    };
+                    (slot, born.then_some(child))
+                })
+                .collect(),
+        };
+        StatusItem {
+            vessel: id,
+            subject: entry.map(|vc| vc.subject.clone()),
+            uid_slot: entry.map(|vc| vc.uid_slot),
+            state,
+            why,
+            holding: Some((self.config.warden.get(), vessel.chronicle().epoch().get())),
+            last_seal: last_seal_and_turn(vessel),
+            shipped: match self.coord.shipped(id) {
+                Ok(p) => (p.lsn != Lsn::new(0)).then_some(p.lsn),
+                Err(_) => before.as_ref().and_then(|b| b.shipped),
+            },
+            last_run: last_run.or_else(|| before.as_ref().and_then(|b| b.last_run.clone())),
+            forks,
+            held: match vessel.held_proposals() {
+                Ok((held, _)) => held.len() as u64,
+                Err(_) => before.as_ref().map_or(0, |b| b.held),
+            },
+            unanswered: effects.unanswered() as u64,
+            obligations: effects.open_obligations().len() as u64,
+        }
+    }
+
+    /// The owner's record of its open Vessel, written whole
+    /// ([`Node::status_of`]).
+    fn note(
+        &self,
+        entry: Option<&VesselConf>,
+        vessel: &Vessel<BlkLayers>,
+        effects: &Effects,
+        state: VesselState,
+        why: String,
+        last_run: Option<LastRun>,
+    ) {
+        self.status
+            .put(self.status_of(entry, vessel, effects, state, why, last_run));
+    }
+
+    /// The record of a running Vessel, brought up to what its owner has
+    /// at hand between two of the agent's requests: its newest Seal (one
+    /// record read for its turn), the newest Seal this run shipped, and
+    /// the two counts the effect engine keeps.  The held actions are not
+    /// counted here (S7-c (b)), and nobody is asked.
+    fn note_running(&self, vessel: &Vessel<BlkLayers>, effects: &Effects, shipped: Option<Lsn>) {
+        let Some(mut r) = self.status.one(vessel.id()) else {
+            return;
+        };
+        if r.last_seal.map(|(lsn, _)| lsn) != vessel.last_seal().map(|p| p.lsn) {
+            r.last_seal = last_seal_and_turn(vessel);
+        }
+        r.shipped = r.shipped.max(shipped);
+        r.unanswered = effects.unanswered() as u64;
+        r.obligations = effects.open_obligations().len() as u64;
+        self.status.put(r);
+    }
+
+    /// The record's state alone (and why), for a Vessel whose owner has
+    /// one: a run starts, a fence is learnt, the Vessel is closed.
+    fn note_state(&self, id: ChronicleId, state: VesselState, why: String) {
+        if let Some(mut r) = self.status.one(id) {
+            r.state = state;
+            r.why = why;
+            self.status.put(r);
+        }
+    }
+
+    /// A listed Vessel that could not be opened or started here: `failed`
+    /// with why.  What the record before named of it stays.
+    fn note_failed(&self, id: ChronicleId, entry: &VesselConf, why: String) {
+        let mut r = self.status.one(id).unwrap_or(StatusItem {
+            vessel: id,
+            subject: None,
+            uid_slot: None,
+            state: VesselState::Failed,
+            why: String::new(),
+            holding: None,
+            last_seal: None,
+            shipped: None,
+            last_run: None,
+            forks: Vec::new(),
+            held: 0,
+            unanswered: 0,
+            obligations: 0,
+        });
+        r.subject = Some(entry.subject.clone());
+        r.uid_slot = Some(entry.uid_slot);
+        r.state = VesselState::Failed;
+        r.why = why;
+        self.status.put(r);
+    }
+
+    /// An entry the source's guard refused (the supervisor's `Refused`
+    /// event): `refused` with why, unless the Vessel keeps running with
+    /// its entry before, whose owner's record stands.
+    pub fn note_refused(&self, id: ChronicleId, subject: &str, why: &str, kept_previous: bool) {
+        if kept_previous && self.status.one(id).is_some() {
+            return;
+        }
+        let mut r = self.status.one(id).unwrap_or(StatusItem {
+            vessel: id,
+            subject: None,
+            uid_slot: None,
+            state: VesselState::Refused,
+            why: String::new(),
+            holding: None,
+            last_seal: None,
+            shipped: None,
+            last_run: None,
+            forks: Vec::new(),
+            held: 0,
+            unanswered: 0,
+            obligations: 0,
+        });
+        r.subject = Some(subject.to_string());
+        r.state = VesselState::Refused;
+        r.why = why.to_string();
+        self.status.put(r);
+    }
+
+    /// The Warden's status records, as `Status` is answered (D115 item
+    /// 6): the one of `vessel`, or all.
+    pub fn status(&self, vessel: Option<ChronicleId>) -> Vec<StatusItem> {
+        self.status.answer(vessel)
+    }
+
     fn make_fork(
         &self,
         vc: &VesselConf,
@@ -5308,6 +5515,7 @@ impl Node {
             // opening).
             Ok(out) => {
                 open.spent = true;
+                self.status.remove(id);
                 PurgeOut::Purged(format!("{out:?}"))
             }
             Err(e) => {
@@ -6374,6 +6582,7 @@ impl Node {
             local_seals: self.config.storage.local_seals,
             folded: 0,
             fold_failures: (0, None),
+            shipped: Arc::default(),
         };
         // A crash between taking a Seal and publishing it, or the birth
         // Seal just taken: publish now.  Counted only if this shipped it (a
@@ -7104,6 +7313,8 @@ impl Node {
                     vc,
                     verif: &verif,
                     jobs,
+                    shipped: publisher.shipped.clone(),
+                    noted: None,
                 };
                 let mut session = Session::new(&mut *vessel, verdict)?
                     .with_effects(&mut *effects)
@@ -7335,30 +7546,8 @@ impl WardenHold {
             .clone()
     }
 
-    /// Whether a source's entry lists the Vessel.
-    fn is_listed(&self) -> bool {
-        self.listed
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_some()
-    }
-}
-
-impl Hold for WardenHold {
-    type Vessel = OpenVessel;
-    type Req = Job;
-    /// Done (what the job found is in the sender it carries), or why the
-    /// job was not handed to the Vessel.
-    type Reply = Result<(), String>;
-    type RunOut = Result<Report, DaemonError>;
-    type Error = DaemonError;
-
-    /// The one opening and recovery step (D115 step 5).  For a run: as a
-    /// start finds the Vessel (born, rebuilt, taken over as its entry
-    /// says).  For a request: by id, only a Vessel this Warden holds with
-    /// its state here; and only the TTL pass's purge opens one whose purge
-    /// is committed (§6.7).
-    fn open(&self, by: Opening<'_, Job>) -> Result<OpenVessel, DaemonError> {
+    /// The opening itself ([`Hold::open`], which notes what became of it).
+    fn open_inner(&self, by: Opening<'_, Job>) -> Result<OpenVessel, DaemonError> {
         let node = self.node()?;
         let (start_total, opened) = match by {
             Opening::Run => {
@@ -7434,6 +7623,54 @@ impl Hold for WardenHold {
         })
     }
 
+    /// Whether a source's entry lists the Vessel.
+    fn is_listed(&self) -> bool {
+        self.listed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+}
+
+impl Hold for WardenHold {
+    type Vessel = OpenVessel;
+    type Req = Job;
+    /// Done (what the job found is in the sender it carries), or why the
+    /// job was not handed to the Vessel.
+    type Reply = Result<(), String>;
+    type RunOut = Result<Report, DaemonError>;
+    type Error = DaemonError;
+
+    /// The one opening and recovery step (D115 step 5).  For a run: as a
+    /// start finds the Vessel (born, rebuilt, taken over as its entry
+    /// says).  For a request: by id, only a Vessel this Warden holds with
+    /// its state here; and only the TTL pass's purge opens one whose purge
+    /// is committed (§6.7).
+    fn open(&self, by: Opening<'_, Job>) -> Result<OpenVessel, DaemonError> {
+        let opened = self.open_inner(by);
+        // Its status record (D115 item 6).  An opening for a run is noted
+        // by the run, as `running`, once.
+        if let Ok(node) = self.node() {
+            let entry = self.entry();
+            match (&opened, &entry) {
+                (Ok(open), _) if open.ready.is_none() => node.note(
+                    entry.as_ref(),
+                    &open.vessel,
+                    &open.effects,
+                    VesselState::Open,
+                    String::new(),
+                    None,
+                ),
+                (Ok(_), _) => {}
+                // Of a Vessel a source lists: one opened by id for a
+                // request leaves no record of a request that failed.
+                (Err(e), Some(vc)) => node.note_failed(self.id, vc, e.to_string()),
+                (Err(_), None) => {}
+            }
+        }
+        opened
+    }
+
     /// S4-a: the coordinator's holding against the epoch this Vessel was
     /// opened at, as a run's watch asks it ([`moved_from`]).
     fn holding(&self, open: &OpenVessel) -> Holding<DaemonError> {
@@ -7453,6 +7690,15 @@ impl Hold for WardenHold {
                     o.epoch.get(),
                     epoch.get()
                 );
+                node.note_state(
+                    self.id,
+                    VesselState::Fenced,
+                    format!(
+                        "Warden {} holds it now, at epoch {}",
+                        o.holder.get(),
+                        o.epoch.get()
+                    ),
+                );
                 Holding::Lost
             }
             Err(e) => Holding::Unknown(DaemonError::Coord(e)),
@@ -7468,6 +7714,10 @@ impl Hold for WardenHold {
         // request.
         open.ready = None;
         let opened_now = std::mem::take(&mut open.opened_now);
+        // For its status record: what this request changed shows in the
+        // log's tail, or it was an operator's act (a fork leaves the
+        // parent's log as it was).
+        let (act, tail) = (matches!(job, Job::Act(..)), open.vessel.tail().lsn);
         match job {
             // A second look while its attempts run: they are being run.
             Job::Attempts(slot, tx) if open.attempting => {
@@ -7550,6 +7800,18 @@ impl Hold for WardenHold {
                 open.look_again |= look && open.attempting;
             }
         }
+        // A request that read only writes no record again: its held
+        // actions are counted from the log (S7-c (b)).
+        if !open.spent && (act || open.vessel.tail().lsn != tail) {
+            node.note(
+                self.entry().as_ref(),
+                &open.vessel,
+                &open.effects,
+                VesselState::Open,
+                String::new(),
+                None,
+            );
+        }
         Ok(())
     }
 
@@ -7569,6 +7831,14 @@ impl Hold for WardenHold {
         let vc = self
             .entry()
             .ok_or_else(|| DaemonError::Refused("a run of a Vessel no entry lists".into()))?;
+        node.note(
+            Some(&vc),
+            &open.vessel,
+            &open.effects,
+            VesselState::Running,
+            String::new(),
+            None,
+        );
         loop {
             let promoted = Stop::new();
             let report = node.run_open(&vc, open, stop, &promoted, jobs);
@@ -7582,6 +7852,7 @@ impl Hold for WardenHold {
                 // as every start opened it before rev. 42.
                 Err(e) => {
                     open.spent = true;
+                    node.note_failed(self.id, &vc, format!("its run failed: {e}"));
                     return Err(e);
                 }
             };
@@ -7592,6 +7863,22 @@ impl Hold for WardenHold {
                 );
                 continue;
             }
+            let (state, why) = if report.fenced {
+                (
+                    VesselState::Fenced,
+                    "another Warden holds it now: its agent was stopped (D113)".to_string(),
+                )
+            } else {
+                (VesselState::Open, String::new())
+            };
+            node.note(
+                Some(&vc),
+                &open.vessel,
+                &open.effects,
+                state,
+                why,
+                Some(last_run_of(&report)),
+            );
             return Ok(report);
         }
     }
@@ -7621,6 +7908,20 @@ impl Hold for WardenHold {
     /// record was durable when it was acknowledged, and a close is as a
     /// stop (D92).
     fn close(&self, open: OpenVessel) {
+        // Its status record: a Vessel a source lists is `closed` here
+        // (fenced or failed, it stays that, with why); any other has no
+        // record once it is closed.  A purged Vessel's is gone already.
+        if let Ok(node) = self.node() {
+            if !self.is_listed() {
+                node.status.remove(self.id);
+            } else if node
+                .status
+                .one(self.id)
+                .is_some_and(|r| matches!(r.state, VesselState::Open | VesselState::Running))
+            {
+                node.note_state(self.id, VesselState::Closed, String::new());
+            }
+        }
         let OpenVessel { sender, .. } = open;
         sender.close();
     }
@@ -7639,6 +7940,38 @@ impl Hold for WardenHold {
                 "Vessel {id}: whether this Warden still holds it could not be asked ({e}): ask again"
             ),
         })
+    }
+}
+
+/// The Vessel's newest Seal and its turn (one record read); the turn is 0
+/// where the Seal's record is not on this node any more.
+fn last_seal_and_turn(vessel: &Vessel<BlkLayers>) -> Option<(Lsn, u64)> {
+    use taso_core::record::Payload;
+    let seal = vessel.last_seal()?;
+    let turn = match vessel.chronicle().frame(seal.lsn) {
+        Ok(Some(f)) => match Payload::decode(&f.payload) {
+            Ok(Payload::Seal(s)) => s.turn.get(),
+            _ => 0,
+        },
+        _ => 0,
+    };
+    Some((seal.lsn, turn))
+}
+
+/// A run's report as the status record names it.
+fn last_run_of(r: &Report) -> LastRun {
+    LastRun {
+        start: match r.start {
+            Start::Birth => HowStarted::Birth,
+            Start::Rebirth => HowStarted::Rebirth,
+            Start::Open | Start::Refuse(_) => HowStarted::Open,
+        },
+        agent_ok: r.agent.as_ref().map(|(ok, _)| *ok),
+        stopped: r.stopped,
+        fenced: r.fenced,
+        birth_seal: r.settled.birth.map(|p| p.lsn),
+        reset_to: r.settled.rolled_back_to.map(|p| p.lsn),
+        discarded_blocks: r.settled.discarded_blocks,
     }
 }
 
@@ -10559,9 +10892,122 @@ mod tests {
             verifier_limits: crate::verify::VerifierLimits::default(),
             attempt_failpoint: crate::attempt::no_failpoints(),
             owners: Default::default(),
+            status: Default::default(),
             this: std::sync::Weak::new(),
             sessions: Default::default(),
         }
+    }
+
+    /// Step 7: a Warden that has opened nothing has no status records;
+    /// an entry its guard refused has one, `refused` with why, and so has
+    /// a listed Vessel whose opening failed, `failed` with why and its
+    /// uid slot.  A refusal that kept the entry before leaves a record
+    /// that is there as it was.  `Status` reads what was written: the
+    /// one, or all in Vessel id order; a record goes when it is removed.
+    #[test]
+    fn status_records_of_vessels_with_no_owner_here() {
+        use crate::decidesrv::Decide;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = NodeDecider(bare_node(tmp.path()).into_shared());
+        let node = &*d.0;
+        assert_eq!(d.status(None), Ok(vec![]));
+        let (a, b) = (vessel_id(ns(1), b"a"), vessel_id(ns(1), b"b"));
+        assert_eq!(d.status(Some(a)), Ok(vec![]));
+
+        node.note_refused(a, "a", "its uid slot is another Vessel's", false);
+        let r = node.status(Some(a)).pop().unwrap();
+        assert_eq!(
+            (r.state, r.why.as_str(), r.subject.as_deref(), r.uid_slot),
+            (
+                VesselState::Refused,
+                "its uid slot is another Vessel's",
+                Some("a"),
+                None
+            )
+        );
+        assert_eq!((r.holding, r.last_seal, r.last_run), (None, None, None));
+
+        let vc = node.config.vessels[0].clone();
+        node.note_failed(b, &vc, "opening: no log here".into());
+        let r = node.status(Some(b)).pop().unwrap();
+        assert_eq!(
+            (r.state, r.why.as_str(), r.uid_slot),
+            (
+                VesselState::Failed,
+                "opening: no log here",
+                Some(vc.uid_slot)
+            )
+        );
+        assert_eq!(r.subject.as_deref(), Some(vc.subject.as_str()));
+        // The guard refuses a changed entry and the Vessel keeps its entry
+        // before: the record that is there stands.
+        node.note_refused(b, &vc.subject, "a changed uid slot", true);
+        assert_eq!(node.status(Some(b)).pop().unwrap(), r);
+        // With no record, the refusal is what there is to say.
+        let c = vessel_id(ns(1), b"c");
+        node.note_refused(c, "c", "a changed uid slot", true);
+        assert_eq!(node.status(Some(c))[0].state, VesselState::Refused);
+        // A state alone changes a record that is there, and no other.
+        node.note_state(b, VesselState::Closed, String::new());
+        assert_eq!(node.status(Some(b))[0].state, VesselState::Closed);
+        node.note_state(vessel_id(ns(1), b"z"), VesselState::Closed, String::new());
+
+        let mut want = vec![a, b, c];
+        want.sort_by_key(|i| *i.as_bytes());
+        let all: Vec<ChronicleId> = d.status(None).unwrap().iter().map(|i| i.vessel).collect();
+        assert_eq!(all, want);
+        assert!(node.status.remove(a));
+        assert_eq!(d.status(Some(a)), Ok(vec![]));
+        assert_eq!(d.status(None).unwrap().len(), 2);
+    }
+
+    /// Step 7: a run's report as its status record names it.
+    #[test]
+    fn a_runs_report_becomes_the_records_last_run() {
+        let pos = |n| Position {
+            lsn: Lsn::new(n),
+            hash: taso_core::envelope::HashVal::from_bytes([0; 32]),
+        };
+        let mut r = Report {
+            subject: "a".into(),
+            start: Start::Rebirth,
+            connections: 1,
+            published: 2,
+            publish_failures: 0,
+            pruned: 0,
+            prune_failures: (0, None),
+            agent: Some((false, "exit 3".into())),
+            settled: Settled {
+                birth: None,
+                was_at: Some(pos(9)),
+                rolled_back_to: Some(pos(7)),
+                discarded_blocks: Some(4),
+                ..Settled::default()
+            },
+            stopped: true,
+            fenced: false,
+        };
+        assert_eq!(
+            last_run_of(&r),
+            LastRun {
+                start: HowStarted::Rebirth,
+                agent_ok: Some(false),
+                stopped: true,
+                fenced: false,
+                birth_seal: None,
+                reset_to: Some(Lsn::new(7)),
+                discarded_blocks: Some(4),
+            }
+        );
+        r.start = Start::Birth;
+        r.agent = None;
+        r.fenced = true;
+        r.settled.birth = Some(pos(2));
+        let l = last_run_of(&r);
+        assert_eq!(
+            (l.start, l.agent_ok, l.fenced, l.birth_seal),
+            (HowStarted::Birth, None, true, Some(Lsn::new(2)))
+        );
     }
 
     /// 4a: whatever keeps the Warden from listing a Vessel's held
