@@ -467,6 +467,13 @@ fn report(
         }
         Event::Refused(r) => {
             println!("{}: refused: {}", r.subject, r.reason);
+            // Its status record (D115 item 6): nothing of it has an owner.
+            node.note_refused(
+                taso_core::envelope::ChronicleId::from_bytes(r.key),
+                &r.subject,
+                &r.reason,
+                r.kept_previous,
+            );
             last.entry(r.subject.clone()).or_insert(false);
         }
         Event::SourceFailed(e) => {
