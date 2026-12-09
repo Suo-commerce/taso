@@ -120,8 +120,8 @@ mod tests {
             last_run: None,
             forks: vec![],
             held: 0,
-            released: 0,
             unanswered: 0,
+            obligations: 0,
         }
     }
 

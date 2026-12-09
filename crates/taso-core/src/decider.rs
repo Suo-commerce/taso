@@ -242,12 +242,17 @@ pub struct StatusItem {
     pub last_run: Option<LastRun>,
     /// Its fork slots, in the entry's order, and the child born in each.
     pub forks: Vec<(u32, Option<ChronicleId>)>,
-    /// Actions held for a reviewer.
+    /// Actions held for a reviewer, as counted from the Vessel's log
+    /// while no agent ran: at its opening, at a run's end and after each
+    /// request on the idle Vessel.  During a run it is the count from the
+    /// run's start (S7-c (b), 2026-12-09): `Proposals` has them as they
+    /// are.
     pub held: u64,
-    /// Actions released.
-    pub released: u64,
-    /// Released actions that have no outcome yet.
+    /// Released actions whose sender has reported no outcome yet.
     pub unanswered: u64,
+    /// Open obligations: released actions whose outcome is unknown.  The
+    /// Vessel releases nothing more until each is resolved.
+    pub obligations: u64,
 }
 
 fn opt_u64(out: &mut Canon, v: Option<u64>) {
@@ -302,7 +307,9 @@ impl Canonical for StatusItem {
         for (slot, child) in &self.forks {
             out.u32(*slot).option(child.as_ref());
         }
-        out.u64(self.held).u64(self.released).u64(self.unanswered);
+        out.u64(self.held)
+            .u64(self.unanswered)
+            .u64(self.obligations);
     }
 }
 
@@ -342,8 +349,8 @@ fn status_item(r: &mut Reader<'_>) -> Result<StatusItem, DecodeError> {
         })?,
         forks: r.seq(|r| Ok((r.u32()?, r.option(Reader::chronicle)?)))?,
         held: r.u64()?,
-        released: r.u64()?,
         unanswered: r.u64()?,
+        obligations: r.u64()?,
     })
 }
 
@@ -1612,8 +1619,8 @@ mod tests {
             last_run: None,
             forks: vec![],
             held: 0,
-            released: 0,
             unanswered: 0,
+            obligations: 0,
         }
     }
 
@@ -1669,8 +1676,8 @@ mod tests {
             }),
             forks: vec![(4, Some(w)), (5, None)],
             held: 1,
-            released: 2,
-            unanswered: 3,
+            unanswered: 2,
+            obligations: 3,
         };
         let mut items = vec![record(1)];
         for state in [
